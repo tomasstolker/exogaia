@@ -402,9 +402,7 @@ class SamplingResults:
             # Create array of random primary masses with Gaussian distribution
             # mean = primary_mass[0], std = primary_mass[1]
             random_primary_masses = np.random.normal(
-                loc=primary_mass[0],
-                scale=primary_mass[1],
-                size=n_samples
+                loc=primary_mass[0], scale=primary_mass[1], size=n_samples
             )
 
             for i in range(n_samples):
@@ -711,6 +709,7 @@ class SamplingResults:
         truths: typing.Optional[typing.Dict[str, Real]] = None,
         marker_time: typing.Optional[typing.Union[str, Time]] = None,
         plot_file: typing.Optional[str] = None,
+        show_companion: bool = False,
     ) -> Figure:
         """
         Plot the maximum-likelihood photocenter orbit together with
@@ -735,6 +734,14 @@ class SamplingResults:
         plot_file : str, None
             File name for the output plot. The plot is shown instead of
             stored if the argument is set to ``None``.
+        show_companion : bool
+            If ``True``, show the companion orbit instead of the
+            photocenter orbit. The companion orbit is computed from the
+            photocenter orbit using the mass ratio between the companion
+            and primary star, so assuming that the photocenter coincides
+            with the primary star. Primary masses are sampled from a
+            normal distribution, based on the ``primary_mass`` stored
+            in ``pickle_file``.
 
         Returns
         -------
@@ -776,7 +783,64 @@ class SamplingResults:
             epoch_astrometry=self.epoch_astrometry, verbose=False
         )
 
-        for sample_idx in sample_indices:
+        @beartype
+        def get_orbit_scaling(
+            sample_param: typing.Dict[str, Real],
+            primary_mass: Real,
+        ) -> Real:
+            """
+            Calculate the scaling factor for the companion orbit
+            relative to the photocenter/primary orbit. This accounts
+            for the mass ratio between the companion and primary star.
+
+            Parameters
+            ----------
+            sample_param : dict
+                Model parameters dictionary
+            primary_mass : float, optional
+                Sampled primary mass for uncertainty propagation.
+
+            Returns
+            -------
+            float
+                Scaling factor to convert photocenter orbit
+                to companion orbit.
+            """
+
+            # sma_0 is photocenter semi-major axis (mas)
+            # Reconstruct sma_0 from TI elements (parameter indices
+            # match the 12-parameter model)
+            # Parameters are: [ra_offset, dec_offset, parallax,
+            # mu_ra, mu_dec, period, ecc, tau, sma_0, inc, aop, pan]
+
+            # Calculate companion mass from orbital parameters
+            # Using the astrometric mass function:
+            # f_mass = (sma_0/parallax)^3 / (period/365.25)^2
+
+            _, companion_mass = calc_mass_from_sma(
+                sma_0=sample_param["sma"],
+                period=sample_param["per"],
+                parallax=sample_param["parallax"],
+                primary_mass=primary_mass,
+            )
+
+            # Scaling factor for companion orbit
+            # a_companion/a_photocenter = -(M_primary / M_companion)
+            # The negative sign places the companion on opposite side
+            # of the photocenter/primary position
+
+            return -(primary_mass / companion_mass)
+
+        # Create array of random primary masses for uncertainty propagation
+
+        if show_companion:
+            primary_masses = np.random.normal(
+                loc=self.epoch_astrometry.primary_mass[0],
+                scale=self.epoch_astrometry.primary_mass[1],
+                size=n_samples,
+            )
+
+        for sample_counter, sample_idx in enumerate(sample_indices):
             sample_param = param_list_to_dict(self.samples[sample_idx])
 
             obs_time_sample = np.linspace(
@@ -789,6 +853,14 @@ class SamplingResults:
                 sample_param,
                 obs_time=obs_time_sample,
             )
+
+            if show_companion:
+                scaling = get_orbit_scaling(
+                    sample_param, primary_mass=primary_masses[sample_counter]
+                )
+
+                delta_ra_sample = delta_ra_sample * scaling
+                delta_dec_sample = delta_dec_sample * scaling
 
             plt.plot(
                 delta_ra_sample,
@@ -812,6 +884,12 @@ class SamplingResults:
                 truths,
                 obs_time=obs_time_truth,
             )
+
+            if show_companion:
+                scaling = get_orbit_scaling(truths)
+
+                delta_ra_truth = delta_ra_truth * scaling
+                delta_dec_truth = delta_dec_truth * scaling
 
             plt.plot(
                 delta_ra_truth,
@@ -839,6 +917,12 @@ class SamplingResults:
         delta_ra_full, delta_dec_full = kepler_model.calc_orbit(
             model_param, obs_time=obs_time_full
         )
+
+        if show_companion:
+            scaling = get_orbit_scaling(model_param)
+
+            delta_ra_full = delta_ra_full * scaling
+            delta_dec_full = delta_dec_full * scaling
 
         # Plot orbit with maximum likelihood
 
@@ -873,6 +957,16 @@ class SamplingResults:
             model_param,
             obs_time=np.array([t_per + 0.5 * period_years]),
         )
+
+        # Scale periastron and apastron to companion orbit if needed
+        if show_companion:
+            scaling = get_orbit_scaling(model_param)
+
+            delta_ra_per = delta_ra_per * scaling
+            delta_dec_per = delta_dec_per * scaling
+
+            delta_ra_ap = delta_ra_ap * scaling
+            delta_dec_ap = delta_dec_ap * scaling
 
         # Plot line of apsides
 
@@ -937,44 +1031,52 @@ class SamplingResults:
         delta_ra, delta_dec = kepler_model.calc_orbit(model_param, obs_time=None)
         residuals = kepler_model.calc_residuals(model_param)
 
-        for i, res_item in enumerate(residuals):
-            if i == 0:
-                color = "goldenrod"
-                zorder = 3
+        if show_companion:
+            scaling = get_orbit_scaling(model_param)
 
-            elif i == len(residuals) - 1:
-                color = "goldenrod"
-                zorder = 3
+            delta_ra = delta_ra * scaling
+            delta_dec = delta_dec * scaling
 
-            else:
-                color = "goldenrod"
-                zorder = 2
+        # Plot epoch astrometry data points (not shown for companion orbit)
+        if not show_companion:
+            for i, res_item in enumerate(residuals):
+                if i == 0:
+                    color = "goldenrod"
+                    zorder = 3
 
-            x1 = delta_ra[i] + sin_scan_ang[i] * (res_item + obs_err[i])
-            x2 = delta_ra[i] + sin_scan_ang[i] * (res_item - obs_err[i])
-            y1 = delta_dec[i] + cos_scan_ang[i] * (res_item + obs_err[i])
-            y2 = delta_dec[i] + cos_scan_ang[i] * (res_item - obs_err[i])
+                elif i == len(residuals) - 1:
+                    color = "goldenrod"
+                    zorder = 3
 
-            plt.plot(
-                [x1, x2],
-                [y1, y2],
-                "-",
-                lw=1,
-                color=color,
-                zorder=zorder,
-            )
+                else:
+                    color = "goldenrod"
+                    zorder = 2
 
-            plt.plot(
-                delta_ra[i] + sin_scan_ang[i] * res_item,
-                delta_dec[i] + cos_scan_ang[i] * res_item,
-                ls="none",
-                marker="s",
-                ms=4.0,
-                mew=1.0,
-                color=color,
-                mec="black",
-                zorder=zorder,
-            )
+                x1 = delta_ra[i] + sin_scan_ang[i] * (res_item + obs_err[i])
+                x2 = delta_ra[i] + sin_scan_ang[i] * (res_item - obs_err[i])
+                y1 = delta_dec[i] + cos_scan_ang[i] * (res_item + obs_err[i])
+                y2 = delta_dec[i] + cos_scan_ang[i] * (res_item - obs_err[i])
+
+                plt.plot(
+                    [x1, x2],
+                    [y1, y2],
+                    "-",
+                    lw=1,
+                    color=color,
+                    zorder=zorder,
+                )
+
+                plt.plot(
+                    delta_ra[i] + sin_scan_ang[i] * res_item,
+                    delta_dec[i] + cos_scan_ang[i] * res_item,
+                    ls="none",
+                    marker="s",
+                    ms=4.0,
+                    mew=1.0,
+                    color=color,
+                    mec="black",
+                    zorder=zorder,
+                )
 
         # Plot barycenter
 
@@ -1016,6 +1118,13 @@ class SamplingResults:
             delta_ra_post = np.empty(self.samples.shape[0])
             delta_dec_post = np.empty(self.samples.shape[0])
 
+            if show_companion:
+                primary_masses = np.random.normal(
+                    loc=self.epoch_astrometry.primary_mass[0],
+                    scale=self.epoch_astrometry.primary_mass[1],
+                    size=self.samples.shape[0],
+                )
+
             for sample_idx, sample_item in enumerate(self.samples):
                 sample_param = param_list_to_dict(sample_item)
 
@@ -1023,6 +1132,16 @@ class SamplingResults:
                     sample_param,
                     obs_time=np.array([marker_jyear]),
                 )
+
+                if show_companion:
+                    primary_mass_sample = primary_masses[sample_idx]
+
+                    scaling = get_orbit_scaling(
+                        sample_param, primary_mass=primary_mass_sample
+                    )
+
+                    delta_ra_tmp = delta_ra_tmp * scaling
+                    delta_dec_tmp = delta_dec_tmp * scaling
 
                 delta_ra_post[sample_idx] = delta_ra_tmp[0]
                 delta_dec_post[sample_idx] = delta_dec_tmp[0]
@@ -1107,6 +1226,12 @@ class SamplingResults:
                     obs_time=np.array([marker_jyear]),
                 )
 
+                if show_companion:
+                    scaling = get_orbit_scaling(truths)
+
+                    delta_ra_marker = delta_ra_marker * scaling
+                    delta_dec_marker = delta_dec_marker * scaling
+
                 plt.plot(
                     delta_ra_marker,
                     delta_dec_marker,
@@ -1126,6 +1251,12 @@ class SamplingResults:
                 model_param,
                 obs_time=np.array([marker_jyear]),
             )
+
+            if show_companion:
+                scaling = get_orbit_scaling(model_param)
+
+                delta_ra_marker = delta_ra_marker * scaling
+                delta_dec_marker = delta_dec_marker * scaling
 
             plt.plot(
                 delta_ra_marker,
