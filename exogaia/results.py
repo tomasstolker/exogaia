@@ -17,7 +17,12 @@ from matplotlib.figure import Figure
 from scipy.stats import gaussian_kde, norm
 
 from exogaia.models import KeplerModel
-from exogaia.utils import param_dict_to_list, param_list_to_dict, print_section
+from exogaia.utils import (
+    calc_mass_from_sma,
+    param_dict_to_list,
+    param_list_to_dict,
+    print_section,
+)
 
 
 class SamplingResults:
@@ -318,6 +323,7 @@ class SamplingResults:
         truths: typing.Optional[typing.Dict[str, Real]] = None,
         outlier_fraction: typing.Optional[Real] = None,
         plot_file: typing.Optional[str] = None,
+        inc_companion_mass: bool = False,
     ) -> Figure:
         """
         Function for plotting the posterior distributions.
@@ -338,6 +344,12 @@ class SamplingResults:
             will exclude 1 percent of the most outliers. This
             can be useful if a few outlier samples determine
             the ranges of the plot axes and posterior binning.
+        inc_companion_mass : bool
+            If ``True``, include the companion mass posterior
+            (derived parameter) in the corner plot. The companion
+            mass is calculated using random primary masses drawn
+            from a Gaussian distribution with mean and standard
+            deviation from the stored primary mass uncertainty.
 
         Returns
         -------
@@ -378,6 +390,40 @@ class SamplingResults:
             truths_new[10] = np.degrees(truths_new[10])
             truths_new[11] = np.degrees(truths_new[11])
 
+        # Calculate companion mass posterior if requested
+        # This is a derived parameter calculated from the fitted orbit parameters
+        # Primary mass uncertainty is propagated through Gaussian sampling
+
+        if inc_companion_mass:
+            primary_mass = self.epoch_astrometry.primary_mass
+            n_samples = post_samples.shape[0]
+            companion_mass = np.zeros(n_samples)
+
+            # Create array of random primary masses with Gaussian distribution
+            # mean = primary_mass[0], std = primary_mass[1]
+            random_primary_masses = np.random.normal(
+                loc=primary_mass[0],
+                scale=primary_mass[1],
+                size=n_samples
+            )
+
+            for i in range(n_samples):
+                try:
+                    _, companion_mass[i] = calc_mass_from_sma(
+                        sma_0=post_samples[i, 8],
+                        period=post_samples[i, 5],
+                        parallax=post_samples[i, 2],
+                        primary_mass=random_primary_masses[i],
+                    )
+                except (ValueError, RuntimeError):
+                    # Handle cases where mass calculation fails (e.g., invalid parameters)
+                    companion_mass[i] = np.nan
+
+            post_samples = np.column_stack((post_samples, companion_mass))
+
+            if truths is not None and "companion_mass" in truths:
+                truths_new = np.append(truths_new, truths["companion_mass"])
+
         # Quantiles for the 1D distributions (-1, 1 sigma)
 
         quantiles = [norm.cdf(n_sigma) for n_sigma in [-1, 1]]
@@ -394,7 +440,8 @@ class SamplingResults:
         # Exclude outlier fraction from the posterior plot for clarity
 
         if outlier_fraction is not None:
-            range_select = np.full(self.n_params, 1.0 - outlier_fraction)
+            n_params_total = self.n_params + (1 if inc_companion_mass else 0)
+            range_select = np.full(n_params_total, 1.0 - outlier_fraction)
         else:
             range_select = None
 
@@ -432,8 +479,20 @@ class SamplingResults:
             "(deg)",
         ]
 
+        if inc_companion_mass:
+            params.append(r"$M_2$")
+            units.append(r"($M_\odot$)")
+
+        # Build labels for corner plot
+        labels = []
+        for param, unit in zip(params, units):
+            if unit is None:
+                labels.append(param)
+            else:
+                labels.append(f"{param} {unit}")
+
         titles = []
-        for i in range(self.n_params):
+        for i in range(post_samples.shape[1]):
             q_16, q_50, q_84 = np.quantile(post_samples[:, i], title_quantiles)
             q_minus, q_plus = q_50 - q_16, q_84 - q_50
 
@@ -451,7 +510,7 @@ class SamplingResults:
             post_samples,
             truths=truths_new,
             truth_color="mediumseagreen",
-            labels=self.labels,
+            labels=labels,
             titles=titles,
             title_quantiles=title_quantiles,
             title_fmt=None,
