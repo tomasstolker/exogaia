@@ -762,7 +762,19 @@ class SamplingResults:
 
         print_section("Plot orbit")
 
-        print("")
+        if show_companion:
+            print("Orbit type: companion")
+        else:
+            print("Orbit type: photocenter")
+
+        print(f"Number of samples: {n_samples}")
+        print(f"Marker time: {marker_time}")
+
+        if truths is not None:
+            print("\nTruths:")
+            for key, value in truths.items():
+                print(f"   - {key} = {value:.2f}")
+
         fig = plt.figure(figsize=(3.8, 2))
         ax = plt.gca()
 
@@ -786,7 +798,7 @@ class SamplingResults:
         @beartype
         def get_orbit_scaling(
             sample_param: typing.Dict[str, Real],
-            primary_mass: Real,
+            primary_mass: typing.Optional[Real] = None,
         ) -> Real:
             """
             Calculate the scaling factor for the companion orbit
@@ -806,6 +818,16 @@ class SamplingResults:
                 Scaling factor to convert photocenter orbit
                 to companion orbit.
             """
+
+            # Use provided primary_mass or default to the mean
+            # from pickle file. This is important because the
+            # scaling depends on the primary mass, and when no
+            # specific sample is provided (e.g., for truth or ML orbits),
+            # the mean primary mass from the fitted data is used
+            # to ensure consistent scaling.
+
+            if primary_mass is None:
+                primary_mass = self.epoch_astrometry.primary_mass[0]
 
             # sma_0 is photocenter semi-major axis (mas)
             # Reconstruct sma_0 from TI elements (parameter indices
@@ -958,7 +980,6 @@ class SamplingResults:
             obs_time=np.array([t_per + 0.5 * period_years]),
         )
 
-        # Scale periastron and apastron to companion orbit if needed
         if show_companion:
             scaling = get_orbit_scaling(model_param)
 
@@ -1037,7 +1058,8 @@ class SamplingResults:
             delta_ra = delta_ra * scaling
             delta_dec = delta_dec * scaling
 
-        # Plot epoch astrometry data points (not shown for companion orbit)
+        # Plot epoch astrometry data points with photocenter orbit
+
         if not show_companion:
             for i, res_item in enumerate(residuals):
                 if i == 0:
