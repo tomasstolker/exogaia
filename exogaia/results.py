@@ -406,21 +406,14 @@ class SamplingResults:
             )
 
             for i in range(n_samples):
-                try:
-                    _, companion_mass[i] = calc_mass_from_sma(
-                        sma_0=post_samples[i, 8],
-                        period=post_samples[i, 5],
-                        parallax=post_samples[i, 2],
-                        primary_mass=random_primary_masses[i],
-                    )
-                except (ValueError, RuntimeError):
-                    # Handle cases where mass calculation fails (e.g., invalid parameters)
-                    companion_mass[i] = np.nan
+                _, companion_mass[i] = calc_mass_from_sma(
+                    sma_0=post_samples[i, 8],
+                    period=post_samples[i, 5],
+                    parallax=post_samples[i, 2],
+                    primary_mass=random_primary_masses[i],
+                )
 
             post_samples = np.column_stack((post_samples, companion_mass))
-
-            if truths is not None and "companion_mass" in truths:
-                truths_new = np.append(truths_new, truths["companion_mass"])
 
         # Quantiles for the 1D distributions (-1, 1 sigma)
 
@@ -1210,19 +1203,20 @@ class SamplingResults:
             cumsum = np.cumsum(density_sorted)
             cumsum /= cumsum[-1]
 
-            level_997 = density_sorted[np.searchsorted(cumsum, 0.997)]
+            # Enclosed probabilities for a 2D Gaussian
 
-            # Mask very low-density regions
+            sigma = np.array([1.0, 2.0, 3.0])
+            prob = 1.0 - np.exp(-0.5 * sigma**2)
 
-            density_masked = np.ma.masked_less(density, level_997)
+            levels = density_sorted[np.searchsorted(cumsum, prob)]
 
             # Filled KDE
 
             plt.contourf(
                 xx,
                 yy,
-                density_masked,
-                levels=np.linspace(level_997, density.max(), 15),
+                density,
+                levels=np.append(levels[::-1], density.max()),
                 cmap="Purples",
                 alpha=1.0,
                 zorder=0,

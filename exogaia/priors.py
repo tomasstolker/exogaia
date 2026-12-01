@@ -8,6 +8,7 @@ from numbers import Real
 import numpy as np
 
 from beartype import beartype, typing
+from scipy.stats import beta as beta_dist
 from scipy.stats import norm, truncnorm
 
 
@@ -447,3 +448,86 @@ class FixedPrior(Prior):
         """
 
         return np.full(unit_samples.shape, self.fix_val)
+
+
+class BetaPrior(Prior):
+    """
+    Class for a beta prior with support on the interval [0, 1].
+    """
+
+    @beartype
+    def __init__(self, alpha: Real, beta: Real) -> None:
+        """
+        Parameters
+        ----------
+        alpha : float
+            First shape parameter of the beta distribution.
+        beta : float
+            Second shape parameter of the beta distribution.
+
+        Returns
+        -------
+        NoneType
+            None
+        """
+
+        if not np.isfinite(alpha) or alpha <= 0.0:
+            raise ValueError("'alpha' should be finite and larger than zero")
+
+        if not np.isfinite(beta) or beta <= 0.0:
+            raise ValueError("'beta' should be finite and larger than zero")
+
+        self.alpha = alpha
+        self.beta = beta
+        self.rng = np.random.default_rng()
+
+    @beartype
+    def __repr__(self) -> str:
+        """
+        String representation of the class.
+
+        Returns
+        -------
+        str
+            Details on the prior.
+        """
+
+        return f"Beta: [{self.alpha:.2f}, {self.beta:.2f}]"
+
+    @beartype
+    def draw_samples(self, n_samples: int) -> np.ndarray:
+        """
+        Method for drawing random samples from the prior distribution.
+
+        Parameters
+        ----------
+        n_samples : int
+            Number of samples to draw.
+
+        Returns
+        -------
+        np.ndarray
+            Array with the drawn samples.
+        """
+
+        samples = self.rng.uniform(low=0.0, high=1.0, size=n_samples)
+
+        return self.transform_samples(samples)
+
+    @beartype
+    def transform_samples(self, unit_samples: np.ndarray) -> np.ndarray:
+        """
+        Method for transforming the unit samples into parameter samples.
+
+        Parameters
+        ----------
+        unit_samples : np.ndarray
+            Array with unit samples.
+
+        Returns
+        -------
+        np.ndarray
+            Array with parameter samples.
+        """
+
+        return beta_dist.ppf(unit_samples, self.alpha, self.beta)

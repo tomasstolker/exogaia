@@ -427,7 +427,7 @@ def param_dict_to_list(param_dict: typing.Dict[str, Real]) -> typing.List[Real]:
         If required parameters are missing from the dictionary.
     """
 
-    if len(param_dict) not in [5, 7, 9, 12]:
+    if len(param_dict) not in [5, 7, 9, 12, 13]:
         raise ValueError(
             "Number of parameters in the dictionary is "
             f"{len(param_dict)}, whereas there should "
@@ -446,6 +446,9 @@ def param_dict_to_list(param_dict: typing.Dict[str, Real]) -> typing.List[Real]:
 
     if len(param_dict) == 12:
         param_order += ["per", "ecc", "tau", "sma", "inc", "aop", "pan"]
+
+    if len(param_dict) == 13:
+        param_order += ["per", "ecc", "tau", "sma", "inc", "aop", "pan", "mass_2"]
 
     missing_param = [k for k in param_order if k not in param_dict]
 

@@ -22,6 +22,7 @@ from exogaia.data import EpochAstrometry
 from exogaia.leastsq import LeastSquares
 from exogaia.models import KeplerModel
 from exogaia.priors import (
+    BetaPrior,
     LogUniformPrior,
     NormalPrior,
     SinPrior,
@@ -148,8 +149,9 @@ class NestedSampler:
 
         # Default orbit priors
 
-        self.priors["per"] = LogUniformPrior(1e1, 5e3)
+        self.priors["per"] = LogUniformPrior(1e1, 1e4)
         self.priors["ecc"] = UniformPrior(0.0, 1.0)
+        # self.priors["ecc"] = BetaPrior(1.0, 2.0)
         self.priors["tau"] = UniformPrior(0.0, 1.0)
         self.priors["sma"] = LogUniformPrior(1e-3, 100.0)
         self.priors["inc"] = SinPrior()
@@ -982,6 +984,7 @@ class MCMCSampler:
 
         self.priors["per"] = LogUniformPrior(1e1, 5e3)
         self.priors["ecc"] = UniformPrior(0.0, 1.0)
+        # self.priors["ecc"] = BetaPrior(1.0, 2.0)
         self.priors["tau"] = UniformPrior(0.0, 1.0)
         self.priors["sma"] = LogUniformPrior(1e-3, 100.0)
         self.priors["inc"] = SinPrior()
