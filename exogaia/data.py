@@ -2,17 +2,24 @@
 Module for Gaia epoch astrometry data.
 """
 
+import json
 import warnings
+import shlex
+import subprocess
 
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from numbers import Real
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryFile
 
 import h5py
 import healpy
 import numpy as np
 import pandas as pd
 import pooch
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from astropy import constants as c
 from astropy import units as u
@@ -23,7 +30,11 @@ from astroquery.gaia import Gaia
 from astroquery.simbad import Simbad
 from beartype import beartype, typing
 from imf.imf import make_cluster
+from pooch import HTTPDownloader
 from scipy.interpolate import RegularGridInterpolator
+from tempfile import TemporaryDirectory
+from typing import BinaryIO
+from urllib.parse import SplitResult, quote, unquote, urlsplit
 
 from exogaia.models import KeplerModel, StarModel
 from exogaia.planets import OccurrenceRate
@@ -980,7 +991,7 @@ class GaiaAstrometry(EpochAstrometry):
                 "gaiadr4.nss_non_linear_spectro",
                 "gaiadr4.nss_two_body_orbit",
                 "gaiadr4.nss_vim_fl",
-                "gaiadr4.nss_epoch_flags",
+                # "gaiadr4.nss_epoch_flags",
                 "gaiadr4.nss_masses",
                 "gaiadr4.nss_multiple_orbits",
                 "gaiadr4.nss_multiplicity",
@@ -1044,6 +1055,15 @@ class GaiaAstrometry(EpochAstrometry):
                         # Convert the full column to unicode, preserving its mask
                         gaia_result[col_name] = col.astype("U")
 
+            # Convert variable-length numeric rows to NumPy arrays with a shared
+            # float64 dtype so Astropy can write them as Parquet list columns
+
+            for name in gaia_result.colnames:
+                if gaia_result[name].dtype == object:
+                    gaia_result[name] = [
+                        np.asarray(r, dtype=np.float64) for r in gaia_result[name]
+                    ]
+
             # Save the table
 
             output_file = f"{table_item}.parquet"
@@ -1064,7 +1084,11 @@ class GaiaAstrometry(EpochAstrometry):
     ) -> typing.Dict[str, Real]:
         """
         Retrieve stellar parameters and astrometric diagnostics
-        from the Gaia DR3 or DR4 catalog.
+        from a local Parquet file or the Gaia Archive.
+
+        Look up the supplied source ID in the Parquet file for
+        the requested release in ~/.exogaia. If the file or source
+        is absent, query that release in the Gaia Archive.
 
         Parameters
         ----------
@@ -1072,8 +1096,7 @@ class GaiaAstrometry(EpochAstrometry):
             Gaia source ID for the selected ``gaia_release``.
         gaia_release : str
             Gaia data release (default: DR4). The release can be
-            set independently of the class initialization. Source
-            parameters can be retrieved from DR3 or DR4.
+            set independently of the class initialization.
 
         Returns
         -------
@@ -1095,167 +1118,120 @@ class GaiaAstrometry(EpochAstrometry):
         if source_id is None:
             raise ValueError("Please provide a Gaia 'source_id'.")
 
-        # Log in to the Gaia Archive
+        source_id = int(source_id)
 
-        if self.login_esa:
-            credentials_file = Path.home() / ".gaia_credentials"
+        cache_file = (
+            Path.home() / ".exogaia" / f"gaia_{gaia_release.lower()}_200pc.parquet"
+        )
 
-            if credentials_file.is_file():
-                Gaia.login(credentials_file=credentials_file)
+        gaia_result = None
+
+        if cache_file.is_file():
+            id_type = pq.read_schema(cache_file).field("source_id").type
+
+            if pa.types.is_integer(id_type):
+                cache_id = source_id
+
+            elif pa.types.is_string(id_type) or pa.types.is_large_string(id_type):
+                cache_id = str(source_id)
+
             else:
-                Gaia.login()
+                raise TypeError(
+                    f"The Gaia {gaia_release} Parquet source_id "
+                    "column must contain integer or string IDs."
+                )
 
-        # Reference epoch of the astrometric parameters (Julian year)
+            # Filter by ID in Arrow so large Gaia IDs retain full precision
 
-        if gaia_release == "DR3":
-            ref_epoch = 2016.0
-        else:
-            ref_epoch = 2017.5
+            matches = pq.read_table(
+                cache_file,
+                filters=[("source_id", "=", cache_id)],
+            )
 
-        if self.verbose:
-            print(f"Gaia release: {gaia_release}")
-            print(f"Source ID: {source_id}")
-            print(f"Reference epoch: J{ref_epoch:.1f}")
+            if matches.num_rows:
+                gaia_result = matches.slice(0, 1).to_pylist()[0]
 
-        if gaia_release == "DR4":
-            dr4_id = int(source_id)
+        from_cache = gaia_result is not None
 
-            # Sort sources by angular separation
+        if not from_cache:
+            if self.login_esa:
+                credentials_file = Path.home() / ".gaia_credentials"
 
-            dr3_query = f"""
-            SELECT dr3_source_id, angular_distance, probable_match
-            FROM gaiadr4.dr3_neighbourhood
-            WHERE source_id = {dr4_id}
-            ORDER BY angular_distance ASC, dr3_source_id ASC
+                if credentials_file.is_file():
+                    Gaia.login(credentials_file=credentials_file)
+                else:
+                    Gaia.login()
+
+            # Columns available in both Gaia DR3 and DR4
+
+            columns = [
+                "ra",
+                "ra_error",
+                "dec",
+                "dec_error",
+                "parallax",
+                "parallax_error",
+                "pmra",
+                "pmra_error",
+                "pmdec",
+                "pmdec_error",
+                "phot_g_mean_mag",
+                "astrometric_chi2_al",
+                "astrometric_n_obs_al",
+                "astrometric_n_good_obs_al",
+                "ruwe",
+                "astrometric_excess_noise",
+                "nu_eff_used_in_astrometry",
+            ]
+
+            # Additional columns only available in Gaia DR3
+
+            if gaia_release == "DR3":
+                columns.extend(
+                    [
+                        "astrometric_excess_noise_sig",
+                        "non_single_star",
+                    ]
+                )
+
+            gaia_query = f"""
+            SELECT {", ".join(columns)}
+            FROM gaia{gaia_release.lower()}.gaia_source
+            WHERE source_id = {source_id}
             """
 
-            dr3_job = Gaia.launch_job(
-                dr3_query,
+            gaia_job = Gaia.launch_job(
+                gaia_query,
                 dump_to_file=False,
                 verbose=False,
             )
+            gaia_results = gaia_job.get_results()
 
-            dr3_results = dr3_job.get_results()
-
-            probable_id = None
-            same_id = None
-            nearest_id = None
-
-            for row in dr3_results:
-                if np.ma.is_masked(row["dr3_source_id"]):
-                    continue
-
-                candidate_id = int(row["dr3_source_id"])
-
-                # A probable=true match is favored
-                probable = row["probable_match"]
-                if not np.ma.is_masked(probable) and probable:
-                    probable_id = candidate_id
-                    break
-
-                # Adopt an unchanged ID in case no probable match is found
-                if candidate_id == dr4_id:
-                    same_id = candidate_id
-
-                # The first candidate with a finite separation is the nearest
-                distance = row["angular_distance"]
-                if nearest_id is None and not np.ma.is_masked(distance):
-                    if np.isfinite(distance):
-                        nearest_id = candidate_id
-
-            if probable_id is not None:
-                dr3_id = probable_id
-                match_reason = "probable match"
-
-            elif same_id is not None:
-                dr3_id = same_id
-                match_reason = "same source ID"
-
-            else:
-                dr3_id = nearest_id
-                match_reason = "nearest source"
-
-            if dr3_id is None:
-                warnings.warn(
-                    f"No Gaia DR3 counterpart could be "
-                    f"selected for Gaia DR4 source {dr4_id}."
+            if len(gaia_results) == 0:
+                raise ValueError(
+                    f"Gaia {gaia_release} source {source_id} "
+                    "was not found in the gaia_source table."
                 )
 
+            row = gaia_results[0]
+            gaia_result = {column: row[column] for column in gaia_results.colnames}
+
+        ref_epoch = 2016.0 if gaia_release == "DR3" else 2017.5
+
+        if self.verbose:
+            print(f"Requested Gaia release: {gaia_release}")
+            print(f"Source ID: {source_id}")
+            print(f"Reference epoch: J{ref_epoch:.1f}")
+
+            if from_cache:
+                print(f"\nSource parameters: {cache_file}")
             else:
-                if dr3_id != dr4_id:
-                    warnings.warn(
-                        f"Selected Gaia DR3 source {dr3_id} for "
-                        f"Gaia DR4 source {dr4_id} ({match_reason})."
-                    )
-
-                elif self.verbose:
-                    print(f"Gaia DR3 source ID: {dr3_id} (unchanged; {match_reason})")
-
-        print()
-
-        # Columns available in both Gaia DR3 and DR4
-
-        columns = [
-            "ra",
-            "ra_error",
-            "dec",
-            "dec_error",
-            "parallax",
-            "parallax_error",
-            "pmra",
-            "pmra_error",
-            "pmdec",
-            "pmdec_error",
-            "phot_g_mean_mag",
-            "astrometric_chi2_al",
-            "astrometric_n_obs_al",
-            "astrometric_n_good_obs_al",
-            "ruwe",
-            "astrometric_excess_noise",
-            "nu_eff_used_in_astrometry",
-        ]
-
-        # Additional columns only available in Gaia DR3
-
-        if gaia_release == "DR3":
-            columns.extend(
-                [
-                    "astrometric_excess_noise_sig",
-                    "non_single_star",
-                ]
-            )
-
-        gaia_query = f"""
-        SELECT {", ".join(columns)}
-        FROM gaia{gaia_release.lower()}.gaia_source
-        WHERE source_id = {int(source_id)}
-        """
-
-        # Retrieve the source parameters
-
-        gaia_job = Gaia.launch_job(
-            gaia_query,
-            dump_to_file=False,
-            verbose=False,
-        )
-
-        gaia_results = gaia_job.get_results()
-
-        if len(gaia_results) == 0:
-            raise ValueError(
-                f"Gaia {gaia_release} source {source_id} "
-                "was not found in the gaia_source table."
-            )
-
-        gaia_result = gaia_results[0]
+                print(f"\nSource parameters: Gaia {gaia_release} query")
 
         # Helper function for retrieving potentially masked values
 
         def get_value(column: str) -> typing.Optional[float]:
-            if column not in gaia_results.colnames:
-                return None
-
-            value = gaia_result[column]
+            value = gaia_result.get(column)
 
             if value is None or np.ma.is_masked(value):
                 return None
@@ -1265,19 +1241,26 @@ class GaiaAstrometry(EpochAstrometry):
 
             return float(value)
 
-        # Retrieve the stellar parameters
+        # Keep the existing float-valued interface for stellar parameters
+        # Parquet nulls and masked archive values become NaN
 
-        ra_ref = float(gaia_result["ra"])
-        ra_ref_error = float(gaia_result["ra_error"])
-        dec_ref = float(gaia_result["dec"])
-        dec_ref_error = float(gaia_result["dec_error"])
-        parallax = float(gaia_result["parallax"])
-        parallax_error = float(gaia_result["parallax_error"])
-        pmra = float(gaia_result["pmra"])
-        pmra_error = float(gaia_result["pmra_error"])
-        pmdec = float(gaia_result["pmdec"])
-        pmdec_error = float(gaia_result["pmdec_error"])
-        phot_g_mean_mag = float(gaia_result["phot_g_mean_mag"])
+        def get_measurement(column: str) -> float:
+            value = gaia_result[column]
+            if value is None or np.ma.is_masked(value):
+                return float("nan")
+            return float(value)
+
+        ra_ref = get_measurement("ra")
+        ra_ref_error = get_measurement("ra_error")
+        dec_ref = get_measurement("dec")
+        dec_ref_error = get_measurement("dec_error")
+        parallax = get_measurement("parallax")
+        parallax_error = get_measurement("parallax_error")
+        pmra = get_measurement("pmra")
+        pmra_error = get_measurement("pmra_error")
+        pmdec = get_measurement("pmdec")
+        pmdec_error = get_measurement("pmdec_error")
+        phot_g_mean_mag = get_measurement("phot_g_mean_mag")
 
         if self.verbose:
             print(f"RA = {ra_ref:.3f} deg +/- {ra_ref_error:.3f} mas")
@@ -1482,6 +1465,7 @@ class GaiaAstrometry(EpochAstrometry):
         source_id: typing.Union[int, np.int64, str],
         exclude_outliers: bool = True,
         combine_ccds: bool = False,
+        data_url: typing.Optional[str] = None,
     ) -> dict:
         """
         Retrieve Gaia DR4 epoch astrometry and store it as
@@ -1498,6 +1482,12 @@ class GaiaAstrometry(EpochAstrometry):
             transit ID (default: False). The weighted combination
             of the positions and uncertainties is calculated,
             assuming uncorrelated uncertainties between CCDs.
+        data_url : str, optional
+            URL or mounted path to the Golden Sample data directory.
+            The directory must contain the source ID index file.
+            HTTP(S) downloads use Pooch. Epoch data is retrieved
+            through Gaia DataLink by default when the argument
+            is ``None``.
 
         Returns
         -------
@@ -1523,20 +1513,6 @@ class GaiaAstrometry(EpochAstrometry):
 
             print(f"Gaia release: {self.gaia_release}")
             print(f"Source ID: {source_id}")
-
-        # Retrieve the epoch astrometry
-
-        if self.verbose:
-            print()
-
-        epoch_data = Gaia.load_data(
-            ids=[source_id],
-            data_release="Gaia DR4",
-            data_structure="DATAMODEL_GAIA",
-            retrieval_type="EPOCH_ASTROMETRY",
-            format="votable",
-            verbose=self.verbose,
-        )
 
         # Scalar columns containing transit-level information
 
@@ -1571,52 +1547,101 @@ class GaiaAstrometry(EpochAstrometry):
 
         data_columns = scalar_columns + array_columns
 
-        data_frames = []
+        def to_frame(columns):
+            # Construct nullable integers directly to preserve 64-bit IDs.
+            for name in ("source_id", "transit_id"):
+                columns[name] = pd.array(columns[name], dtype="Int64")
+            return pd.DataFrame(columns)
 
-        for tables in epoch_data.values():
-            for table in tables:
-                # Use Gaia field names when converting a VOTable
-
-                if isinstance(table, TableElement):
-                    table = table.to_table(use_names_over_ids=True)
-
-                # Report all missing columns together
-
-                missing_columns = set(data_columns) - set(table.colnames)
-                if missing_columns:
-                    raise ValueError(
-                        "Missing columns in Gaia DR4 epoch "
-                        f"astrometry: {sorted(missing_columns)}"
-                    )
-
-                # Keep CCD arrays as lists and convert masked values to None
-
-                data_frame = pd.DataFrame(
-                    {item: table[item].tolist() for item in data_columns}
-                )
-
-                # Read IDs from the original table to preserve integer precision
-
-                for item in ["source_id", "transit_id"]:
-                    data_frame[item] = pd.array(table[item].tolist(), dtype="Int64")
-
-                # Index CCD slots within each transit
-                # (0 = SM, 1–9 = AF1–AF9 if all slots are retained)
-
-                data_frame["component_index"] = [
-                    list(range(len(times))) for times in data_frame["obs_time_tcb"]
-                ]
-
-                data_frames.append(data_frame)
-
-        if not data_frames:
-            raise ValueError(
-                f"No Gaia DR4 epoch astrometry was returned for source {source_id}."
+        if data_url is None:
+            epoch_data = Gaia.load_data(
+                ids=[source_id],
+                data_release="Gaia DR4",
+                data_structure="DATAMODEL_GAIA",
+                retrieval_type="EPOCH_ASTROMETRY",
+                format="votable",
+                verbose=self.verbose,
             )
 
-        # Stack the transit tables.
+            data_frames = []
+            for tables in epoch_data.values():
+                for table in tables:
+                    if isinstance(table, TableElement):
+                        table = table.to_table(use_names_over_ids=True)
 
-        data = pd.concat(data_frames, ignore_index=True)
+                    missing_columns = set(data_columns) - set(table.colnames)
+                    if missing_columns:
+                        raise ValueError(
+                            "Missing columns in Gaia DR4 epoch "
+                            f"astrometry: {sorted(missing_columns)}"
+                        )
+
+                    if len(table):
+                        data_frames.append(
+                            to_frame(
+                                {name: table[name].tolist() for name in data_columns}
+                            )
+                        )
+
+            if not data_frames:
+                raise ValueError(
+                    "No Gaia DR4 epoch astrometry was "
+                    f"returned for source {source_id}."
+                )
+
+            data = pd.concat(data_frames, ignore_index=True)
+
+        else:
+            remote = data_url.startswith(("http://", "https://"))
+            base_url = data_url.rstrip("/")
+            matches = []
+
+            if remote:
+                download = HTTPDownloader(timeout=60, chunk_size=1024**2)
+
+            with (TemporaryDirectory() if remote else nullcontext()) as temp_dir:
+                def fetch(relative_path):
+                    path = PurePosixPath(relative_path)
+                    if path.is_absolute() or ".." in path.parts:
+                        raise ValueError(f"Invalid dataset path: {relative_path}")
+
+                    if temp_dir is None:
+                        return Path(data_url) / path
+
+                    local_file = Path(temp_dir) / "download"
+                    url = f"{base_url}/{quote(path.as_posix(), safe='/=')}"
+                    download(url, output_file=str(local_file), pooch=None)
+                    return local_file
+
+                index_file = fetch("source_id_index.json")
+                entries = json.loads(index_file.read_text(encoding="utf-8"))
+
+                for entry in entries:
+                    low = int(entry["min_source_id"])
+                    high = int(entry["max_source_id"])
+                    if not low <= source_id <= high:
+                        continue
+
+                    table = pq.read_table(
+                        fetch(entry["path"]),
+                        columns=data_columns,
+                        filters=[("source_id", "=", source_id)],
+                        partitioning=None,
+                    )
+                    if table.num_rows:
+                        matches.append(table)
+
+            if not matches:
+                raise LookupError(f"Gaia DR4 source {source_id} was not found at {base_url}.")
+
+            table = pa.concat_tables(matches)
+            data = to_frame({name: table[name].to_pylist() for name in data_columns})
+
+        # Index CCD slots within each transit (0 = SM, 1–9 = AF1–AF9)
+
+        data["component_index"] = [
+            list(range(len(times))) for times in data["obs_time_tcb"]
+        ]
 
         # Number of transits
 
@@ -1633,7 +1658,9 @@ class GaiaAstrometry(EpochAstrometry):
 
         # Exclude Sky Mapper measurements
 
-        data = data.loc[data["component_index"] != 0].copy()
+        data = data.loc[
+            data["component_index"] != 0
+        ].copy()
 
         # Remove rows with missing measurements
         # Do not require all columns to be populated
@@ -1682,7 +1709,9 @@ class GaiaAstrometry(EpochAstrometry):
         ]
 
         for item in float_columns:
-            data[item] = pd.to_numeric(data[item], errors="coerce").astype(np.float64)
+            data[item] = pd.to_numeric(
+                data[item], errors="coerce"
+            ).astype(np.float64)
 
         # Set the used by AGIS boolean flags
 
@@ -1725,8 +1754,7 @@ class GaiaAstrometry(EpochAstrometry):
 
         n_ccd_valid = len(data)
 
-        # Count AGIS decisions before applying the optional filter
-
+        # Count AGIS decisions before applying the optional filter.
         agis_used = data["used_by_agis_al"]
         n_agis_unused = int(agis_used.eq(False).sum())
         n_agis_unknown = int(agis_used.isna().sum())
@@ -1737,17 +1765,16 @@ class GaiaAstrometry(EpochAstrometry):
         n_ccd_selected = len(data)
         if data.empty:
             raise ValueError(
-                "No Gaia DR4 AF measurements remain "
-                f"for source {source_id} after filtering "
-                "(valid={n_ccd_valid}, selected={n_ccd_selected})."
+                f"No Gaia DR4 AF measurements remain for source {source_id} "
+                f"after filtering (valid={n_ccd_valid}, selected={n_ccd_selected})."
             )
 
         # Sort the CCD observations chronologically
 
         data = data.sort_values("obs_time_tcb", ignore_index=True)
 
-        # Convert the observation times from nanoseconds
-        # since J2010.0 (TCB) to Julian years (TCB)
+        # Convert the observation times from nanoseconds since
+        # J2010.0 (TCB) to Julian years (TCB).
 
         obs_time = (
             Time("J2010.0", scale="tcb")
@@ -1766,13 +1793,17 @@ class GaiaAstrometry(EpochAstrometry):
         if combine_ccds:
             data = self._combine_ccds(data)
 
-            data["obs_time_bary_corr"] = data["transit_id"].map(bary_corr)
+            data["obs_time_bary_corr"] = data["transit_id"].map(
+                bary_corr
+            )
 
         data = data.sort_values("obs_time_tcb", ignore_index=True)
 
         # Calculate the sine and cosine of the AL scan angle.
 
-        scan_ang = np.radians(data["scan_pos_angle"].to_numpy(dtype=np.float64))
+        scan_ang = np.radians(
+            data["scan_pos_angle"].to_numpy(dtype=np.float64)
+        )
 
         data["sin_scan_ang"] = np.sin(scan_ang)
         data["cos_scan_ang"] = np.cos(scan_ang)
@@ -1787,7 +1818,9 @@ class GaiaAstrometry(EpochAstrometry):
             + data["obs_time_bary_corr"] * u.ns.to(u.year)
         )
 
-        data["relative_time_day"] = data["relative_time_year"] * u.year.to(u.day)
+        data["relative_time_day"] = data[
+            "relative_time_year"
+        ] * u.year.to(u.day)
 
         if self.verbose:
             print("\nEpoch astrometry:")
@@ -1796,10 +1829,10 @@ class GaiaAstrometry(EpochAstrometry):
             print(f"   - Valid AF measurements: {n_ccd_valid}")
             print(f"   - Selected AF measurements: {n_ccd_selected}")
             print(f"   - Valid AF measurements unused by AGIS: {n_agis_unused}")
+            print(f"   - Valid AF measurements with unknown AGIS flag: {n_agis_unknown}")
             print(
-                f"   - Valid AF measurements with unknown AGIS flag: {n_agis_unknown}"
+                f"   - Selected transits: {data['transit_id'].nunique()}"
             )
-            print(f"   - Selected transits: {data['transit_id'].nunique()}")
             print(f"   - Combined CCDs: {combine_ccds}")
 
             print(
@@ -1812,8 +1845,8 @@ class GaiaAstrometry(EpochAstrometry):
 
         self.source_id = source_id
         self.data_table = data
-
         return model_param
+
 
     @beartype
     def retrieve_gaia_bh3(
