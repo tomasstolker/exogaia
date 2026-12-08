@@ -19,9 +19,6 @@ from scipy.optimize import minimize, least_squares
 from scipy.stats import chi2, norm
 from tqdm.auto import tqdm
 
-# from matplotlib import cm
-# from matplotlib.colors import Normalize
-
 from exogaia.data import EpochAstrometry
 from exogaia.utils import (
     calc_sma_from_ti,
@@ -34,7 +31,7 @@ from exogaia.utils import (
 
 class LeastSquares:
     """
-    Class for least-squares model fit of epoch astrometry. The best-fit
+    Least-squares fit of the epoch astrometry. The best-fit
     parameters and astrometric model, and the corresponding
     parameter covariance matrix and RUWE are stored as the
     ``best_model``, ``best_param``, ``param_cov``, and ``ruwe``
@@ -65,6 +62,7 @@ class LeastSquares:
         self.inv_cov = np.diag(1.0 / pos_err**2)
 
         # Initialize attributes for least-squares results
+
         self.best_model = None
         self.best_param = None
         self.param_cov = None
@@ -234,6 +232,7 @@ class LeastSquares:
                 and the number of degrees of freedom. This quantity
                 is minimized to obtain ε.
             """
+
             model = np.sum(residuals**2 / (obs_err**2 + params[0] ** 2))
             return (model - self.n_dof) ** 2
 
@@ -315,8 +314,6 @@ class LeastSquares:
         if obs_pos is None:
             obs_pos = self.data_table["centroid_pos_al"].to_numpy()
 
-        # obs_err = self.data_table["centroid_pos_error_al"].to_numpy()
-
         # Number of model parameters
         n_param = design.shape[1]
 
@@ -363,7 +360,13 @@ class LeastSquares:
         if self.epoch_astrometry.sim_data:
             ruwe = np.sqrt(self.chi2_red)
         else:
-            ruwe = np.sqrt(self.chi2_red) / self.epoch_astrometry.u0_norm
+            uwe = np.sqrt(self.chi2_red)
+            u0_norm = self.epoch_astrometry.u0_norm
+
+            if u0_norm is not None:
+                ruwe = uwe / u0_norm
+            else:
+                ruwe = np.nan
 
         # F2 estimator, which obeys a normal distribution N(0,1)
         # See Equation 1 in Halbwachs et al. (2023)
@@ -493,6 +496,7 @@ class LeastSquares:
             print_section("Single star (5 parameters)")
 
         # Epoch astrometry data
+
         obs_time = self.data_table["obs_time_tcb"].to_numpy()
         obs_pos = self.data_table["centroid_pos_al"].to_numpy()
         obs_err = self.data_table["centroid_pos_error_al"].to_numpy()
@@ -502,6 +506,7 @@ class LeastSquares:
         par_fac = self.data_table["parallax_factor_al"].to_numpy()
 
         # Design matrix for least-squares fit
+
         design = np.column_stack(
             [
                 sin_scan_ang,
@@ -724,6 +729,7 @@ class LeastSquares:
             print_section("Binary star (7 parameters)")
 
         # Epoch astrometry data
+
         obs_time = self.data_table["obs_time_tcb"].to_numpy()
         obs_pos = self.data_table["centroid_pos_al"].to_numpy()
         obs_err = self.data_table["centroid_pos_error_al"].to_numpy()
@@ -733,6 +739,7 @@ class LeastSquares:
         par_fac = self.data_table["parallax_factor_al"].to_numpy()
 
         # Design matrix for least-squares fit
+
         design = np.column_stack(
             [
                 sin_scan_ang,
@@ -1466,52 +1473,79 @@ class LeastSquares:
             epoch of periastron dimensions. The default is 30, so
             calculating a grid with shape (30, 30, 30).
         map_type : str
-            Either 'ruwe', to plot a map of the RUWE, 'chi2_det',
-            to plot a map of the detection significance,
+            Either 'uwe' or 'ruwe', to plot a map of the UWE or RUWE,
+            'chi2_det', to plot a map of the detection significance,
             :math:`\\chi^2_\\mathrm{single} - \\chi^2_\\mathrm{orbit}`,
             or 'chi2_param', to plot a map of the parameter
             confidence, :math:`\\chi^2 - \\chi^2_\\mathrm{min}`
-            (default: 'chi2_det').
+            (default: 'chi2_det'). If the RUWE normalization is
+            unavailable, 'ruwe' falls back to 'uwe'.
         plot_file : str, None
             File name of the plot with the results. No plot
             is created when the argument is set to ``None``.
         verbose : bool
             Print some information (default: True).
-        n_sigma : tuple(float), None
+        n_sigma : sequence of float, None
             Gaussian-equivalent significance levels for the
             confidence contours when ``map_type="chi2_param"``.
             If ``None``, 1, 3, and 5 sigma contours are used.
 
         Returns
         -------
-        Figure
-            Matplotlib ``Figure`` object.
+        Figure, None
+            Matplotlib ``Figure`` object. A ``None`` is returned if
+            ``plot_file`` is set to ``None``.
         """
 
         if verbose:
             print_section("Orbit grid (12-parameters)")
 
-        if map_type not in ["ruwe", "chi2_det", "chi2_param"]:
+        if map_type not in ["uwe", "ruwe", "chi2_det", "chi2_param"]:
             raise ValueError(
-                "The argument of 'map_type' should be set "
-                "to 'ruwe', 'chi2_det', or 'chi2_param."
+                "The argument of 'map_type' should be set to "
+                "'uwe', 'ruwe', 'chi2_det', or 'chi2_param'."
             )
 
+        if n_points < 2:
+            raise ValueError("The number of grid points must be at least 2.")
+
+        if map_type == "ruwe" and not self.epoch_astrometry.sim_data:
+            u0_norm = self.epoch_astrometry.u0_norm
+
+            if u0_norm is None:
+                warnings.warn(
+                    "RUWE normalization is unavailable. Plotting UWE instead.",
+                )
+                map_type = "uwe"
+
         if n_sigma is None:
-            n_sigma = np.array([1.0, 3.0, 5.0])
-        else:
-            n_sigma = np.array(n_sigma)
+            n_sigma = [1.0, 3.0, 5.0]
+
+        if map_type == "chi2_param":
+            n_sigma = np.unique(n_sigma)
 
         # Epoch astrometry data
+
         obs_pos = self.data_table["centroid_pos_al"].to_numpy()
         rel_yr = self.data_table["relative_time_year"].to_numpy()
         sin_scan_ang = self.data_table["sin_scan_ang"].to_numpy()
         cos_scan_ang = self.data_table["cos_scan_ang"].to_numpy()
         par_fac = self.data_table["parallax_factor_al"].to_numpy()
 
+        if obs_pos.size <= 12:
+            raise ValueError(
+                "More than 12 observations are required for an orbital fit"
+            )
+
         # Null hypothesis
+
         self.singl_5param(plot_file=None, verbose=False)
         chi2_5param = self.chi2
+
+        if not np.isfinite(chi2_5param):
+            raise RuntimeError(
+                "The five-parameter fit returned a non-finite chi-square"
+            )
 
         # Grid for the log10(P/days)
         logp_list = np.linspace(np.log10(5e1), np.log10(1e5), n_points)
@@ -1528,11 +1562,11 @@ class LeastSquares:
             epoch_astrometry=self.epoch_astrometry, verbose=False
         )
 
-        map_grid = np.zeros((logp_list.size, ecc_list.size, tau_list.size))
-        tau_grid = np.zeros((logp_list.size, ecc_list.size, tau_list.size))
+        # Intialize the grid map with NaNs
+        map_grid = np.full((logp_list.size, ecc_list.size, tau_list.size), np.nan)
 
-        global_ruwe = np.inf
-        global_chi2 = None
+        global_ruwe = np.nan
+        global_chi2 = np.inf
         global_chi2_red = None
         global_n_dof = None
         global_model = None
@@ -1575,36 +1609,37 @@ class LeastSquares:
                         design, obs_pos=obs_pos, verbose=False
                     )
 
-                    if ruwe < global_ruwe:
-                        global_ruwe = ruwe
+                    uwe = np.sqrt(self.chi2_red)
+
+                    # Select the best orbit using chi-square
+
+                    if self.chi2 < global_chi2:
+                        if ruwe is not None:
+                            global_ruwe = ruwe
+                        else:
+                            global_ruwe = np.nan
+
                         global_chi2 = self.chi2
                         global_chi2_red = self.chi2_red
                         global_n_dof = self.n_dof
-                        global_model = best_model
+                        global_model = best_model.copy()
                         global_param = np.hstack(
                             [best_param, period, ecc_item, tau_item]
                         )
-                        # The P, e, and tau covariances are not included
-                        global_cov = param_cov
 
-                    # x_sky = best_param[0] * x_orb + best_param[1] * y_orb
-                    # y_sky = best_param[2] * x_orb + best_param[3] * y_orb
-                    # plt.plot(x_sky, y_sky, 'o')
-                    # plt.plot(x_sky + (best_model-obs_pos)*sin_scan_ang,
-                    #          y_sky + (best_model-obs_pos)*cos_scan_ang, 'o')
-                    # plt.show()
+                        # Conditional covariance at fixed P, e, and tau
+                        global_cov = param_cov.copy()
 
                     if map_type == "ruwe":
-                        # Store RUWE as goodness-of-fit statistic
-                        map_grid[logp_idx, ecc_idx, tau_idx] = ruwe
+                        if ruwe is not None:
+                            map_grid[logp_idx, ecc_idx, tau_idx] = ruwe
+
+                    elif map_type == "uwe":
+                        map_grid[logp_idx, ecc_idx, tau_idx] = uwe
 
                     else:
-                        # Store detection or parameter significance
-                        # Difference is calculated afterwards
+                        # The chi-square difference is calculated afterwards
                         map_grid[logp_idx, ecc_idx, tau_idx] = self.chi2
-
-                    # Store tau for contour plot
-                    tau_grid[logp_idx, ecc_idx, tau_idx] = tau_item
 
                 if verbose:
                     pbar.update(1)
@@ -1612,24 +1647,14 @@ class LeastSquares:
         if verbose:
             pbar.close()
 
-        # fig, ax = plt.subplots(figsize=(7, 3))
-        # cmap = cm.viridis
-        # norm = Normalize(vmin=0.0, vmax=1.0)
-        # ax.errorbar(
-        #     obs_time,
-        #     obs_pos-global_model,
-        #     yerr=obs_err,
-        #     ls="none",
-        #     marker="s",
-        #     color="black",
-        #     ms=1.0,
-        # )
-        # sm = cm.ScalarMappable(norm=norm, cmap=cmap)
-        # plt.colorbar(sm, ax=ax)
-        # plt.savefig("test.png")
-        # plt.close()
+        # Check is a solution was found
 
-        # Uncorrelated uncertainties
+        if global_cov is None or global_param is None:
+            raise RuntimeError(
+                "No valid least-squares solution was found in the orbit grid"
+            )
+
+        # Conditional marginal uncertainties of the linear parameters
 
         global_sigma = np.sqrt(np.diag(global_cov))
 
@@ -1655,7 +1680,14 @@ class LeastSquares:
         # Print best-fit parameters
 
         if verbose:
-            print(f"\nBest-fit RUWE = {global_ruwe:.3f}")
+            print(f"\nBest-fit chi-square = {global_chi2:.3f}")
+            print(f"Best-fit reduced chi-square = {global_chi2_red:.3f}")
+            print(f"Best-fit UWE = {np.sqrt(global_chi2_red):.3f}")
+
+            if np.isfinite(global_ruwe):
+                print(f"Best-fit RUWE = {global_ruwe:.3f}")
+            else:
+                print("Best-fit RUWE = unavailable")
 
             print("\nBest-fit stellar track:")
             print(
@@ -1703,7 +1735,7 @@ class LeastSquares:
             print(f"   - Mass function (Msun) = {f_mass:.3e}")
             print(f"   - Companion mass (Msun) = {mass_2:.3e}")
 
-        # Store best-fit parameters, model, and RUWE
+        # Store best-fit Campbell parameters, model, and RUWE
 
         self.best_param = thiele_innes_to_campbell(
             self.epoch_astrometry.source_id,
@@ -1718,38 +1750,48 @@ class LeastSquares:
         self.chi2_red = global_chi2_red
         self.n_dof = global_n_dof
 
+        # Do not retain the covariance from the five-parameter fit
+        # The full orbital covariance is not available from the grid
+
+        self.param_cov = None
+
         # Create optional figure
 
         fig = None
 
         if map_type == "chi2_det":
-            # Detection significance
+            # Detection significance:
             # delta chi2 = chi2_single - chi2_orbit
             map_grid = chi2_5param - map_grid
 
         elif map_type == "chi2_param":
             # Parameter confidence:
             # delta chi2 = chi2_orbit - chi2_min
-            map_grid -= np.nanmin(map_grid)
+            map_grid -= global_chi2
 
         if plot_file is not None:
-            # Select minimum RUWE or chi2 along the 3rd axis to create a 2D array
+            # Check the grid contains finite values
+
+            valid = np.isfinite(map_grid)
+
+            if not np.any(valid):
+                raise RuntimeError(
+                    f"No finite values are available for the '{map_type}' map."
+                )
+
+            # At each grid point, keep the best value across all
+            # periastron times. Use infinities for grid points
+            # that are not finite.
 
             if map_type == "chi2_det":
-                map_grid_2d = np.nanmax(map_grid, axis=2)
-                best_idx = np.nanargmax(map_grid, axis=2)
-
+                map_grid_2d = np.max(np.where(valid, map_grid, -np.inf), axis=2)
             else:
-                map_grid_2d = np.nanmin(map_grid, axis=2)
-                best_idx = np.nanargmin(map_grid, axis=2)
+                map_grid_2d = np.min(np.where(valid, map_grid, np.inf), axis=2)
 
-            # Create a grid with the best-fit tau for each period-ecc pair
+            # Mask grid points where every trial was invalid
+            # Marks NaN, +inf, and -inf as missing data
 
-            tau_best = np.zeros((logp_list.size, ecc_list.size))
-            for logp_idx, logp_item in enumerate(logp_list):
-                for ecc_idx, ecc_item in enumerate(ecc_list):
-                    tau_idx = best_idx[logp_idx, ecc_idx]
-                    tau_best[logp_idx, ecc_idx] = tau_grid[logp_idx, ecc_idx, tau_idx]
+            map_grid_2d = np.ma.masked_invalid(map_grid_2d)
 
             # Create goodness-of-fit plot
 
@@ -1763,7 +1805,7 @@ class LeastSquares:
 
             x_grid, y_grid = np.meshgrid(10.0**logp_list, ecc_list)
 
-            # Transpose to make eccentricity rows and semi-major axis columns
+            # Transpose to make eccentricity rows and period columns
 
             c = ax.contourf(x_grid, y_grid, map_grid_2d.T, levels=30)
 
@@ -1786,9 +1828,9 @@ class LeastSquares:
                 color="black",
             )
 
-            if map_type == "ruwe":
+            if map_type in ["uwe", "ruwe"]:
                 cb.ax.set_ylabel(
-                    "RUWE",
+                    map_type.upper(),
                     rotation=270,
                     labelpad=22,
                     fontsize=13.0,
@@ -1810,53 +1852,41 @@ class LeastSquares:
                     fontsize=13.0,
                 )
 
-                # Two-sided Gaussian probabilities
-                q_chi2 = norm.cdf(n_sigma) - norm.cdf(-n_sigma)
+                # Match each two-sided Gaussian sigma level to a
+                # delta-chi-square threshold for the two parameters
+                # shown in the map.
+                # norm.sf(n_sigma) gives the probability above +n_sigma
+                # in a standard normal distribution. Multiply by 2 to
+                # include the lower tail too.
+                # chi2.isf finds the delta-chi-square threshold with
+                # that same probability above it, using 2 degrees of
+                # freedom for the two parameters in the map.
 
-                # Grid shows two parameters: P and e
-                df_chi2 = 2
+                delta_chi2_levels = chi2.isf(2.0 * norm.sf(n_sigma), df=2)
 
-                # Delta chi2 = chi2_orbit - chi2_min
-                delta_chi2_levels = chi2.ppf(q=q_chi2, df=df_chi2)
+                # Label each contour with its sigma value
+
+                fmt = {}
+                for sigma, level in zip(n_sigma, delta_chi2_levels):
+                    fmt[level] = rf"{sigma:g}$\sigma$"
 
                 cs = ax.contour(
                     x_grid,
                     y_grid,
                     map_grid_2d.T,
-                    levels=delta_chi2_levels,
+                    levels=sorted(fmt),
                     colors="white",
                     linestyles="--",
                     linewidths=0.7,
                 )
 
-                fmt = {}
-                for sig_idx, sig_item in enumerate(n_sigma):
-                    fmt[delta_chi2_levels[sig_idx]] = rf"{sig_item}$\sigma$"
-
                 ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=10, fontsize=7)
-
-            # Transpose to make eccentricity rows and semi-major axis columns
-
-            # cs = ax.contour(
-            #     x_grid,
-            #     y_grid,
-            #     tau_best.T,
-            #     levels=10,
-            #     colors="white",
-            #     linewidths=0.7,
-            # )
-            #
-            # ax.clabel(cs, cs.levels, inline=True, fontsize=8, fmt="%1.1f")
 
             ax.set_xlabel("Period (days)")
             ax.set_ylabel("Eccentricity")
             ax.set_xscale("log")
 
             plt.savefig(plot_file)
-
-        # Do not store because the P, e, and tau
-        # covariances are not included
-        # self.param_cov = global_cov
 
         return fig
 
@@ -1869,28 +1899,28 @@ class LeastSquares:
     ) -> typing.Optional[Figure]:
         """
         Fit a Keplerian astrometric orbit using maximum likelihood and
-        (optionally) an additive jitter term, and produce a diagnostic plot
-        of the fit residuals.
+        (optionally) an additive jitter term, and create a diagnostic
+        plot of the fit residuals.
 
-        This method refines an initial 12-parameter Keplerian orbit solution
-        by minimizing the full Gaussian negative log-likelihood using
-        ``scipy.optimize.least_squares``. When enabled, an additional jitter
-        term is fitted and added in quadrature to the formal astrometric
-        uncertainties, such that
+        This method refines the initial 12-parameter Keplerian orbit
+        solution from ``orbit_grid`` by minimizing the full Gaussian
+        negative log-likelihood using ``scipy.optimize.least_squares``.
+        When enabled, an additional jitter term is fitted and added in
+        quadrature to the formal astrometric uncertainties, such that
 
             var_i = sigma_i^2 + epsilon^2 ,
 
         where ``epsilon`` is the astrometric jitter (in mas).
 
-        If no prior best-fit solution is available, an initial orbit grid
-        search is performed automatically.
+        If no prior best-fit solution is available, an initial orbit
+        grid search is performed automatically.
 
         Parameters
         ----------
         inc_jitter : bool
-            If ``True``, include an additional jitter term in the likelihood
-            and fit for its amplitude. The jitter is added in quadrature to
-            the formal astrometric uncertainties.
+            If ``True``, include an additional jitter term in the
+            likelihood and fit for its amplitude. The jitter is
+            added in quadrature to the formal astrometric uncertainties.
         plot_file : str or None
             File name for saving the diagnostic plot of the best-fit orbit
             and residuals. If ``None``, no plot is generated or saved.
@@ -1902,7 +1932,7 @@ class LeastSquares:
         Figure, None
             Matplotlib ``Figure`` object containing the orbit fit and
             astrometric residuals. A ``None`` is returned if the
-            argument of ``plot_file`` if ``False`` or if the
+            argument ``plot_file`` is ``None`` or if the
             fit did not converge.
         """
 
@@ -1913,16 +1943,23 @@ class LeastSquares:
             print_section("Orbit fit (12 parameters)")
 
         # Epoch astrometry data
+
         obs_time = self.data_table["obs_time_tcb"].to_numpy()
         obs_pos = self.data_table["centroid_pos_al"].to_numpy()
         obs_err = self.data_table["centroid_pos_error_al"].to_numpy()
         sin_scan_ang = self.data_table["sin_scan_ang"].to_numpy()
         cos_scan_ang = self.data_table["cos_scan_ang"].to_numpy()
 
+        if obs_pos.size <= 12 + int(inc_jitter):
+            raise ValueError("Insufficient observations for the orbital fit")
+
+        if not np.all(np.isfinite(obs_err) & (obs_err > 0.0)):
+            raise ValueError("Astrometric uncertainties must be finite and positive")
+
         # Initial parameter values
 
         if inc_jitter:
-            # Add the initial jitter (mas)
+            # Add the initial jitter amplitude of 0.1 mas
             fit_param = np.append(self.best_param, 0.1)
 
         else:
@@ -1954,7 +1991,7 @@ class LeastSquares:
                 1000.0,  # (mas)
                 10000.0,  # (mas/yr)
                 10000.0,  # (mas/yr)
-                1e5,  # (days)
+                1e6,  # (days)
                 0.99999,
                 1.0,
                 1e4,
@@ -1964,12 +2001,25 @@ class LeastSquares:
             ]
         )
 
+        # Include jitter in the bounds list
+
         if inc_jitter:
-            # Add bounds for jitter (mas)
-            lower = np.append(lower, 0.0)
-            upper = np.append(upper, 10.0)
+            lower = np.append(lower, 0.0)  # (mas)
+            upper = np.append(upper, 10.0)  # (mas)
 
         bounds = (lower, upper)
+
+        # Check which parameters are outside the bounds before clipping.
+
+        outside_bounds = (fit_param < lower) | (fit_param > upper)
+
+        if np.any(outside_bounds):
+            count = np.count_nonzero(outside_bounds)
+            print(f"Warning: {count} fit parameter(s) clipped to their bounds.")
+
+        # Ensure that the initial parameter values are within the bounds
+
+        fit_param = np.clip(fit_param, lower, upper)
 
         from exogaia.models import KeplerModel
 
@@ -1986,7 +2036,7 @@ class LeastSquares:
             params : np.ndarray
                 Model parameters passed to ``KeplerModel`` and used to
                 compute the model residuals.
-            obs_err : ndarray
+            obs_err : np.ndarray
                 Epoch astrometry uncertainties (mas).
 
             Returns
@@ -2035,12 +2085,20 @@ class LeastSquares:
             # Adding or subtracting such a constant does not change the location
             # of the likelihood maximum, so this formulation is mathematically
             # equivalent for optimization while ensuring real-valued residuals.
+
             var_term = np.sqrt(np.log(var / obs_err**2))
 
             return np.concatenate((data_term, var_term))
 
         result = least_squares(
-            like_residuals, fit_param, args=(obs_err,), bounds=bounds
+            like_residuals,
+            fit_param,
+            args=(obs_err,),
+            bounds=bounds,
+            method="trf",
+            x_scale="jac",
+            jac="3-point",
+            max_nfev=5000,
         )
 
         self.fit_success = result.success
@@ -2050,12 +2108,14 @@ class LeastSquares:
 
             # Covariance from the Moore–Penrose pseudoinverse of J^T J.
             # More numerically stable than np.linalg.inv(jac.T @ jac)
+
             self.param_cov = np.linalg.pinv(result.jac.T @ result.jac)
             param_sig = np.sqrt(np.diag(self.param_cov))
 
             if inc_jitter:
                 fit_param = self.best_param[:-1]
                 fit_var = obs_err**2 + self.best_param[-1] ** 2
+
             else:
                 fit_param = self.best_param
                 fit_var = obs_err**2
@@ -2089,14 +2149,30 @@ class LeastSquares:
                 (self.best_param[5] / 365.25) ** 2 * (self.primary_mass[0] + mass_2)
             ) ** (1.0 / 3.0)
 
+            # UWE and RUWE are diagnostics, not fit parameters
+            # The RUWE normalization may be unavailable for Gaia DR4
+
+            uwe = np.sqrt(self.chi2_red)
+            u0_norm = self.epoch_astrometry.u0_norm
+
             if self.epoch_astrometry.sim_data:
-                self.ruwe = np.sqrt(self.chi2_red)
+                self.ruwe = uwe
+
+            elif u0_norm is not None:
+                self.ruwe = uwe / u0_norm
+
             else:
-                self.ruwe = np.sqrt(self.chi2_red) / self.epoch_astrometry.u0_norm
+                self.ruwe = None
 
             if verbose:
+                print(f"Chi^2: {self.chi2:.3f}")
                 print(f"Reduced chi^2: {self.chi2_red:.3f}")
-                print(f"RUWE: {self.ruwe:.3f}")
+                print(f"UWE: {uwe:.3f}")
+
+                if self.ruwe is not None:
+                    print(f"RUWE: {self.ruwe:.3f}")
+                else:
+                    print("RUWE: unavailable")
 
                 print("\nBest-fit stellar track:")
 
@@ -2571,10 +2647,17 @@ class LeastSquares:
                 axs[2].set_xlabel("Time (yr)")
                 axs[2].set_ylabel("Residuals (mas)")
 
+                # Use UWE when the RUWE normalization is unavailable
+
+                if self.ruwe is not None:
+                    fit_label = f"RUWE = {self.ruwe:.3f}"
+                else:
+                    fit_label = f"UWE = {uwe:.3f}"
+
                 axs[2].text(
                     0.04,
                     0.92,
-                    f"RUWE = {self.ruwe:.3f}",
+                    fit_label,
                     ha="left",
                     va="center",
                     transform=axs[2].transAxes,

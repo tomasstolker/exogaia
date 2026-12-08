@@ -1263,7 +1263,7 @@ class GaiaAstrometry(EpochAstrometry):
         phot_g_mean_mag = get_measurement("phot_g_mean_mag")
 
         if self.verbose:
-            print(f"RA = {ra_ref:.3f} deg +/- {ra_ref_error:.3f} mas")
+            print(f"\nRA = {ra_ref:.3f} deg +/- {ra_ref_error:.3f} mas")
             print(f"Dec = {dec_ref:.3f} deg +/- {dec_ref_error:.3f} mas")
             print(f"Parallax = {parallax:.3f} +/- {parallax_error:.3f} mas")
             print(f"Proper motion in RA = {pmra:.3f} +/- {pmra_error:.3f} mas/yr")
@@ -1482,7 +1482,7 @@ class GaiaAstrometry(EpochAstrometry):
             transit ID (default: False). The weighted combination
             of the positions and uncertainties is calculated,
             assuming uncorrelated uncertainties between CCDs.
-        data_url : str, optional
+        data_url : str, None
             URL or mounted path to the Golden Sample data directory.
             The directory must contain the source ID index file.
             HTTP(S) downloads use Pooch. Epoch data is retrieved
@@ -1599,7 +1599,8 @@ class GaiaAstrometry(EpochAstrometry):
             if remote:
                 download = HTTPDownloader(timeout=60, chunk_size=1024**2)
 
-            with (TemporaryDirectory() if remote else nullcontext()) as temp_dir:
+            with TemporaryDirectory() if remote else nullcontext() as temp_dir:
+
                 def fetch(relative_path):
                     path = PurePosixPath(relative_path)
                     if path.is_absolute() or ".." in path.parts:
@@ -1632,7 +1633,9 @@ class GaiaAstrometry(EpochAstrometry):
                         matches.append(table)
 
             if not matches:
-                raise LookupError(f"Gaia DR4 source {source_id} was not found at {base_url}.")
+                raise LookupError(
+                    f"Gaia DR4 source {source_id} was not found at {base_url}."
+                )
 
             table = pa.concat_tables(matches)
             data = to_frame({name: table[name].to_pylist() for name in data_columns})
@@ -1658,9 +1661,7 @@ class GaiaAstrometry(EpochAstrometry):
 
         # Exclude Sky Mapper measurements
 
-        data = data.loc[
-            data["component_index"] != 0
-        ].copy()
+        data = data.loc[data["component_index"] != 0].copy()
 
         # Remove rows with missing measurements
         # Do not require all columns to be populated
@@ -1709,9 +1710,7 @@ class GaiaAstrometry(EpochAstrometry):
         ]
 
         for item in float_columns:
-            data[item] = pd.to_numeric(
-                data[item], errors="coerce"
-            ).astype(np.float64)
+            data[item] = pd.to_numeric(data[item], errors="coerce").astype(np.float64)
 
         # Set the used by AGIS boolean flags
 
@@ -1754,7 +1753,8 @@ class GaiaAstrometry(EpochAstrometry):
 
         n_ccd_valid = len(data)
 
-        # Count AGIS decisions before applying the optional filter.
+        # Count AGIS decisions before applying the optional filter
+
         agis_used = data["used_by_agis_al"]
         n_agis_unused = int(agis_used.eq(False).sum())
         n_agis_unknown = int(agis_used.isna().sum())
@@ -1793,17 +1793,13 @@ class GaiaAstrometry(EpochAstrometry):
         if combine_ccds:
             data = self._combine_ccds(data)
 
-            data["obs_time_bary_corr"] = data["transit_id"].map(
-                bary_corr
-            )
+            data["obs_time_bary_corr"] = data["transit_id"].map(bary_corr)
 
         data = data.sort_values("obs_time_tcb", ignore_index=True)
 
         # Calculate the sine and cosine of the AL scan angle.
 
-        scan_ang = np.radians(
-            data["scan_pos_angle"].to_numpy(dtype=np.float64)
-        )
+        scan_ang = np.radians(data["scan_pos_angle"].to_numpy())
 
         data["sin_scan_ang"] = np.sin(scan_ang)
         data["cos_scan_ang"] = np.cos(scan_ang)
@@ -1818,9 +1814,7 @@ class GaiaAstrometry(EpochAstrometry):
             + data["obs_time_bary_corr"] * u.ns.to(u.year)
         )
 
-        data["relative_time_day"] = data[
-            "relative_time_year"
-        ] * u.year.to(u.day)
+        data["relative_time_day"] = data["relative_time_year"] * u.year.to(u.day)
 
         if self.verbose:
             print("\nEpoch astrometry:")
@@ -1829,10 +1823,10 @@ class GaiaAstrometry(EpochAstrometry):
             print(f"   - Valid AF measurements: {n_ccd_valid}")
             print(f"   - Selected AF measurements: {n_ccd_selected}")
             print(f"   - Valid AF measurements unused by AGIS: {n_agis_unused}")
-            print(f"   - Valid AF measurements with unknown AGIS flag: {n_agis_unknown}")
             print(
-                f"   - Selected transits: {data['transit_id'].nunique()}"
+                f"   - Valid AF measurements with unknown AGIS flag: {n_agis_unknown}"
             )
+            print(f"   - Selected transits: {data['transit_id'].nunique()}")
             print(f"   - Combined CCDs: {combine_ccds}")
 
             print(
@@ -1846,7 +1840,6 @@ class GaiaAstrometry(EpochAstrometry):
         self.source_id = source_id
         self.data_table = data
         return model_param
-
 
     @beartype
     def retrieve_gaia_bh3(
