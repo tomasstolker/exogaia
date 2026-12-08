@@ -889,15 +889,28 @@ class KeplerModel:
         # Reduced chi^2
         chi2_red = np.sum(residuals**2 / obs_err**2) / n_dof
 
-        # RUWE
+        # Unit weight error and renormalized unit weight error
+
+        uwe = np.sqrt(chi2_red)
+        u0_norm = self.epoch_astrometry.u0_norm
+
         if self.epoch_astrometry.sim_data:
-            ruwe = np.sqrt(chi2_red)
+            ruwe = uwe
+
+        elif u0_norm is not None:
+            ruwe = uwe / u0_norm
+
         else:
-            ruwe = np.sqrt(chi2_red) / self.epoch_astrometry.u0_norm
+            ruwe = np.nan
 
         if self.verbose:
-            print(f"\nReduced chi^2 = {chi2_red:.2f}")
-            print(f"RUWE = {ruwe:.2f}")
+            print(f"\nReduced chi^2 = {chi2_red:.3f}")
+            print(f"UWE = {uwe:.3f}")
+
+            if np.isfinite(ruwe):
+                print(f"RUWE = {ruwe:.3f}")
+            else:
+                print("RUWE = unavailable")
 
         return residuals
 
@@ -943,10 +956,10 @@ class KeplerModel:
         pan = param["pan"]
 
         if np.any(~np.isfinite(per) | (per <= 0.0)):
-            raise ValueError("Orbital periods must be finite and positive.")
+            raise ValueError("Orbital periods must be finite and positive")
 
         if np.any(~np.isfinite(ecc) | (ecc < 0.0) | (ecc >= 1.0)):
-            raise ValueError("Eccentricities must be finite and satisfy 0 <= ecc < 1.")
+            raise ValueError("Eccentricities must be finite and satisfy 0 <= ecc < 1")
 
         # Broadcast one period and phase per orbit over the shared time grid
 
@@ -1207,6 +1220,7 @@ class HipparcosGaiaPMAnomaly:
         gaia_astrometry,
         hipparcos_astrometry,
         verbose: bool = True,
+        orbit_ref_epoch: typing.Optional[Real] = None,
     ) -> None:
         """
         Parameters
@@ -1218,10 +1232,13 @@ class HipparcosGaiaPMAnomaly:
             after calling ``add_hgca()``).
         verbose : bool
             Print information.
+        orbit_ref_epoch : float, None
+            TCB Julian year defining orbital ``tau``. Defaults to
+            the Gaia astrometry reference epoch.
         """
 
         if verbose:
-            print_section("Hipparcos-Gaia proper-motion anomalies", bound_char="=")
+            print_section("Hipparcos-Gaia proper-motion anomaly", bound_char="=")
 
         self.gaia_astrometry = gaia_astrometry
         self.hipparcos_astrometry = hipparcos_astrometry
@@ -1242,7 +1259,10 @@ class HipparcosGaiaPMAnomaly:
         # epoch. It is important to not use the Hipparcos
         # reference epoch for it.
 
-        self.orbit_ref_epoch = gaia_astrometry.ref_epoch.tcb.jyear
+        if orbit_ref_epoch is None:
+            self.orbit_ref_epoch = gaia_astrometry.ref_epoch.tcb.jyear
+        else:
+            self.orbit_ref_epoch = orbit_ref_epoch
 
         if (
             hipparcos_astrometry.hgca_epoch_gaia is None
@@ -1298,6 +1318,243 @@ class HipparcosGaiaPMAnomaly:
         self.chi2_null = None
         self.chi2_orbit = None
         self.delta_chi2 = None
+        self.chi2_hip_null = None
+        self.chi2_hip_orbit = None
+        self.delta_chi2_hip = None
+        self.chi2_gaia_null = None
+        self.chi2_gaia_orbit = None
+        self.delta_chi2_gaia = None
+
+    @staticmethod
+    @beartype
+    def mission_projection(epoch_astrometry, hgca_epoch: np.ndarray) -> np.ndarray:
+        """
+        Project along-scan offsets onto the five astrometric parameters.
+
+        The RA and Dec offsets are at their respective HGCA central epochs.
+
+        Parameters
+        ----------
+        epoch_astrometry : GaiaAstrometry
+            Gaia epoch astrometry with observation times, along-scan
+            uncertainties, scan-angle sine and cosine, and parallax factors.
+        hgca_epoch : np.ndarray
+            Central epochs for RA and Dec. Use the same time scale and
+            year convention as ``obs_time_tcb``.
+
+        Returns
+        -------
+        np.ndarray
+            Projection matrix of shape ``(5, n_obs)``. Multiplying it by
+            a vector of along-scan offsets in observation order gives the
+            fitted offsets in RA, Dec, parallax, and the two corresponding
+            proper-motion components.
+        """
+
+        table = epoch_astrometry.data_table
+        obs_err = table["centroid_pos_error_al"].to_numpy()
+
+        if not np.all(np.isfinite(obs_err) & (obs_err > 0.0)):
+            raise ValueError("Along-scan uncertainties must be finite and positive")
+
+        sin_ang = table["sin_scan_ang"].to_numpy()
+        cos_ang = table["cos_scan_ang"].to_numpy()
+        year = table["obs_time_tcb"].to_numpy()
+
+        # Project each parameter onto the scan direction. Use the
+        # HGCA central epoch of each coordinate as the time origin.
+
+        design = np.column_stack(
+            [
+                sin_ang,
+                cos_ang,
+                table["parallax_factor_al"].to_numpy(),
+                (year - hgca_epoch[0]) * sin_ang,
+                (year - hgca_epoch[1]) * cos_ang,
+            ]
+        )
+
+        # Weight each observation by its inverse variance
+
+        weighted_design = design / obs_err[:, None] ** 2
+
+        # The projection P maps along-scan offsets y to fitted parameter
+        # offsets: beta = P @ y. The weighted least-squares equations give
+        # (A.T @ W @ A) @ P = A.T @ W, where A is the design matrix and
+        # W contains the inverse along-scan variances on its diagonal.
+        #
+        # Factor the 5 × 5 normal matrix once, then reuse the factorization
+        # to solve for all columns of P without forming the matrix inverse.
+
+        factor = cho_factor(design.T @ weighted_design, lower=True)
+
+        return cho_solve(factor, weighted_design.T)
+
+    @staticmethod
+    @beartype
+    def anomaly_observation(
+        hipparcos_astrometry,
+    ) -> typing.Tuple[np.ndarray, np.ndarray]:
+        """
+        Construct the Hipparcos and Gaia proper-motion anomalies.
+
+        Each anomaly is the mission proper motion minus the
+        long-baseline Hipparcos–Gaia proper motion. The covariance
+        assumes that the three input proper-motion estimates have
+        independent uncertainties.
+
+        Parameters
+        ----------
+        hipparcos_astrometry : HipparcosAstrometry
+            Astrometry with the three HGCA proper-motion vectors
+            and their covariance matrices loaded by ``add_hgca()``.
+
+        Returns
+        -------
+        observed : np.ndarray
+            Four-element vector with the Hipparcos anomaly followed
+            by the Gaia anomaly, preserving the input coordinate
+            order within each.
+        covariance : np.ndarray
+            Joint covariance matrix of shape ``(4, 4)``, in the same
+            order as ``observed``.
+        """
+
+        hip = hipparcos_astrometry
+
+        pm_values = (hip.hgca_pm_hip, hip.hgca_pm_gaia, hip.hgca_pm_hg)
+        cov_values = (hip.hgca_cov_hip, hip.hgca_cov_gaia, hip.hgca_cov_hg)
+
+        if any(value is None for value in (*pm_values, *cov_values)):
+            raise ValueError("HGCA data are missing. Run add_hgca() first.")
+
+        pm_hip, pm_gaia, pm_hg = (np.array(value) for value in pm_values)
+        cov_hip, cov_gaia, cov_hg = (np.array(value) for value in cov_values)
+
+        # Subtract the long-baseline proper motion from both missions
+
+        observed = np.concatenate((pm_hip - pm_hg, pm_gaia - pm_hg))
+
+        # The four components are ordered as Hipparcos (RA*, Dec) followed
+        # by Gaia (RA*, Dec). Assemble their 4 × 4 covariance from 2 × 2 blocks.
+        # Assuming independent input errors, each diagonal block adds the
+        # mission and long-baseline covariances. Both anomalies subtract the
+        # same long-baseline proper motion, so their cross-covariance is +cov_hg.
+
+        covariance = np.block([[cov_hip + cov_hg, cov_hg], [cov_hg, cov_gaia + cov_hg]])
+
+        return observed, covariance
+
+    @beartype
+    def projected_anomaly(
+        self,
+        model_param: dict,
+        projections: typing.Tuple[np.ndarray, np.ndarray],
+    ) -> np.ndarray:
+        """
+        Predict the HGCA proper-motion anomalies.
+
+        Calculate the orbit at each mission's observation times and use
+        the precomputed five-parameter projections to predict how the
+        orbital motion affects the fitted positions and proper motions.
+
+        Parameters
+        ----------
+        model_param : dict
+            Model parameters passed to ``KeplerModel.calc_orbit``.
+        projections : tuple(np.ndarray)
+            Hipparcos and Gaia projection matrices, in that order.
+            Each has shape ``(5, n_obs)`` and uses the observation
+            order of the corresponding astrometry table.
+
+        Returns
+        -------
+        np.ndarray
+            Four proper-motion anomaly components in the order
+            Hipparcos RA*, Hipparcos Dec, Gaia RA*, Gaia Dec.
+        """
+
+        fits = []
+        for astrometry, projection in zip(
+            (self.hipparcos_astrometry, self.gaia_astrometry), projections
+        ):
+            table = astrometry.data_table
+
+            orbit = KeplerModel(
+                astrometry, ref_epoch=self.orbit_ref_epoch, verbose=False
+            )
+
+            ra, dec = orbit.calc_orbit(model_param)
+
+            # Project the orbital sky offsets onto each measured scan direction
+
+            along_scan = (
+                ra * table["sin_scan_ang"].to_numpy()
+                + dec * table["cos_scan_ang"].to_numpy()
+            )
+
+            # Recover the offsets absorbed by the mission's five-parameter
+            # fit, in the order RA*, Dec, parallax, pmRA*, pmDec
+
+            fits.append(projection @ along_scan)
+
+        hip_fit, gaia_fit = fits
+
+        # Convert the fitted position difference into the orbital
+        # contribution to the long-baseline proper motion
+
+        pm_hg = (gaia_fit[:2] - hip_fit[:2]) / self.hgca_baseline
+
+        # Subtract the same long-baseline contribution from both mission
+        # proper motions, matching the order used by anomaly_observation().
+
+        return np.concatenate((hip_fit[3:5] - pm_hg, gaia_fit[3:5] - pm_hg))
+
+    @staticmethod
+    @beartype
+    def calc_hip_pm(
+        hipparcos_astrometry,
+        model_param: dict,
+        orbit_ref_epoch: Real,
+        projection: typing.Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """
+        Calculate the orbital contribution to the Hipparcos proper motion.
+
+        Fit the orbital photocenter motion to the Hipparcos scan data using
+        the same five-parameter projection as the full HGCA anomaly model.
+        ``orbit_ref_epoch`` is the TCB Julian year defining ``tau``.
+        ``projection`` may be precomputed using the proper-motion rows of
+        ``mission_projection``.
+
+        Returns
+        -------
+        np.ndarray
+            Orbital proper motion in (RA*, Dec), in mas/yr.
+        """
+
+        if projection is None:
+            if hipparcos_astrometry.hgca_epoch_hip is None:
+                raise ValueError("HGCA epochs are not available. Run add_hgca() first.")
+
+            projection = HipparcosGaiaPMAnomaly.mission_projection(
+                hipparcos_astrometry, hipparcos_astrometry.hgca_epoch_hip
+            )[3:5]
+
+        table = hipparcos_astrometry.data_table
+
+        orbit = KeplerModel(
+            hipparcos_astrometry, ref_epoch=orbit_ref_epoch, verbose=False
+        )
+
+        ra, dec = orbit.calc_orbit(model_param)
+
+        along_scan = (
+            ra * table["sin_scan_ang"].to_numpy()
+            + dec * table["cos_scan_ang"].to_numpy()
+        )
+
+        return projection @ along_scan
 
     @beartype
     def calc_pm_anomaly(
@@ -1509,28 +1766,15 @@ class HipparcosGaiaPMAnomaly:
 
         hip = self.hipparcos_astrometry
 
-        obs_hip = hip.hgca_pm_hip - hip.hgca_pm_hg
-        obs_gaia = hip.hgca_pm_gaia - hip.hgca_pm_hg
-        obs_joint = np.concatenate((obs_hip, obs_gaia))
+        obs_joint, cov_joint = self.anomaly_observation(hip)
+        obs_hip, obs_gaia = obs_joint[:2], obs_joint[2:]
 
         # Treat the three catalog proper motion estimates
         # as independent before differencing.
         # The shared HG term contributes +C_HG to both
         # anomaly covariances and to their cross-covariance.
 
-        cov_hg = hip.hgca_cov_hg
-        cov_hip = hip.hgca_cov_hip + cov_hg
-        cov_gaia = hip.hgca_cov_gaia + cov_hg
-
-        # Assemble the 4x4 covariance in (Hip RA*, Hip Dec, Gaia RA*, Gaia Dec)
-        # order. The diagonal blocks are the covariances of each anomaly.
-
-        cov_joint = np.block(
-            [
-                [cov_hip, cov_hg],
-                [cov_hg, cov_gaia],
-            ]
-        )
+        cov_hip, cov_gaia = cov_joint[:2, :2], cov_joint[2:, 2:]
 
         def chi2_values(
             obs: np.ndarray,

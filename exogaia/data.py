@@ -4,14 +4,12 @@ Module for Gaia epoch astrometry data.
 
 import json
 import warnings
-import shlex
-import subprocess
 
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
 from numbers import Real
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 import h5py
 import healpy
@@ -32,9 +30,6 @@ from beartype import beartype, typing
 from imf.imf import make_cluster
 from pooch import HTTPDownloader
 from scipy.interpolate import RegularGridInterpolator
-from tempfile import TemporaryDirectory
-from typing import BinaryIO
-from urllib.parse import SplitResult, quote, unquote, urlsplit
 
 from exogaia.models import KeplerModel, StarModel
 from exogaia.planets import OccurrenceRate
@@ -1543,17 +1538,21 @@ class GaiaAstrometry(EpochAstrometry):
             "gates",
         ]
 
-        # All columns to keep
+        # Keep the scalar and array-valued columns used below
 
         data_columns = scalar_columns + array_columns
 
         def to_frame(columns):
-            # Construct nullable integers directly to preserve 64-bit IDs.
+            # Keep IDs as exact 64-bit integers, even if some values are missing
+
             for name in ("source_id", "transit_id"):
                 columns[name] = pd.array(columns[name], dtype="Int64")
+
             return pd.DataFrame(columns)
 
         if data_url is None:
+            # Request the source's epoch astrometry from the Gaia Archive
+
             epoch_data = Gaia.load_data(
                 ids=[source_id],
                 data_release="Gaia DR4",
@@ -1566,10 +1565,13 @@ class GaiaAstrometry(EpochAstrometry):
             data_frames = []
             for tables in epoch_data.values():
                 for table in tables:
+                    # Use Gaia's column names when converting a VOTable
+
                     if isinstance(table, TableElement):
                         table = table.to_table(use_names_over_ids=True)
 
                     missing_columns = set(data_columns) - set(table.colnames)
+
                     if missing_columns:
                         raise ValueError(
                             "Missing columns in Gaia DR4 epoch "
@@ -1589,53 +1591,81 @@ class GaiaAstrometry(EpochAstrometry):
                     f"returned for source {source_id}."
                 )
 
+            # Combine the tables returned by the archive
+
             data = pd.concat(data_frames, ignore_index=True)
 
         else:
+            # Read the Parquet dataset from a local directory or an HTTP URL
+
             remote = data_url.startswith(("http://", "https://"))
             base_url = data_url.rstrip("/")
+
             matches = []
 
-            if remote:
-                download = HTTPDownloader(timeout=60, chunk_size=1024**2)
+            def read_matches(fetch):
+                """
+                Append Parquet tables containing rows for the source.
 
-            with TemporaryDirectory() if remote else nullcontext() as temp_dir:
+                Use the source ID index to find candidate files. The fetch
+                function takes a path relative to the dataset directory and
+                returns a local path, downloading the file if needed.
+                """
 
-                def fetch(relative_path):
-                    path = PurePosixPath(relative_path)
-                    if path.is_absolute() or ".." in path.parts:
-                        raise ValueError(f"Invalid dataset path: {relative_path}")
+                # The index lists the range of source IDs in each Parquet file
 
-                    if temp_dir is None:
-                        return Path(data_url) / path
-
-                    local_file = Path(temp_dir) / "download"
-                    url = f"{base_url}/{quote(path.as_posix(), safe='/=')}"
-                    download(url, output_file=str(local_file), pooch=None)
-                    return local_file
-
-                index_file = fetch("source_id_index.json")
+                index_file = fetch(PurePosixPath("source_id_index.json"))
                 entries = json.loads(index_file.read_text(encoding="utf-8"))
 
                 for entry in entries:
                     low = int(entry["min_source_id"])
                     high = int(entry["max_source_id"])
+
                     if not low <= source_id <= high:
                         continue
 
+                    # Require a path relative to the dataset directory
+
+                    path = PurePosixPath(entry["path"])
+                    if path.is_absolute() or ".." in path.parts:
+                        raise ValueError(f"Invalid dataset path: {entry['path']}")
+
+                    # Read only the rows for this source
+
                     table = pq.read_table(
-                        fetch(entry["path"]),
+                        fetch(path),
                         columns=data_columns,
                         filters=[("source_id", "=", source_id)],
                         partitioning=None,
                     )
+
                     if table.num_rows:
                         matches.append(table)
+
+            if remote:
+                download = HTTPDownloader()
+
+                with TemporaryDirectory() as temp_dir:
+                    # Reuse the same temporary file for each download
+                    temp_file = Path(temp_dir) / "download"
+
+                    def fetch_remote(path: PurePosixPath) -> Path:
+                        encoded_path = quote(path.as_posix(), safe="/=")
+                        url = base_url + "/" + encoded_path
+                        download(url, output_file=str(temp_file), pooch=None)
+                        return temp_file
+
+                    read_matches(fetch_remote)
+            else:
+                dataset_dir = Path(data_url)
+                read_matches(lambda path: dataset_dir / path)
 
             if not matches:
                 raise LookupError(
                     f"Gaia DR4 source {source_id} was not found at {base_url}."
                 )
+
+            # Combine all rows found for this source
 
             table = pa.concat_tables(matches)
             data = to_frame({name: table[name].to_pylist() for name in data_columns})
@@ -1792,29 +1822,24 @@ class GaiaAstrometry(EpochAstrometry):
 
         if combine_ccds:
             data = self._combine_ccds(data)
-
             data["obs_time_bary_corr"] = data["transit_id"].map(bary_corr)
 
+        # Apply the transit-level barycentric correction after CCD combination
+
+        data["obs_time_tcb"] += data["obs_time_bary_corr"] * u.ns.to(u.year)
         data = data.sort_values("obs_time_tcb", ignore_index=True)
 
-        # Calculate the sine and cosine of the AL scan angle.
+        # Barycentric-corrected observing times relative to the reference epoch
+
+        data["relative_time_year"] = data["obs_time_tcb"] - self.ref_epoch.tcb.jyear
+        data["relative_time_day"] = data["relative_time_year"] * u.year.to(u.day)
+
+        # Precompute the sine and cosine used for along-scan projection
 
         scan_ang = np.radians(data["scan_pos_angle"].to_numpy())
 
         data["sin_scan_ang"] = np.sin(scan_ang)
         data["cos_scan_ang"] = np.cos(scan_ang)
-
-        # Calculate the observation times relative to the
-        # reference epoch, including the barycentric time
-        # correction as implemented in Gaia's gaiasupdate
-
-        data["relative_time_year"] = (
-            data["obs_time_tcb"]
-            - self.ref_epoch.tcb.jyear
-            + data["obs_time_bary_corr"] * u.ns.to(u.year)
-        )
-
-        data["relative_time_day"] = data["relative_time_year"] * u.year.to(u.day)
 
         if self.verbose:
             print("\nEpoch astrometry:")
@@ -1839,6 +1864,7 @@ class GaiaAstrometry(EpochAstrometry):
 
         self.source_id = source_id
         self.data_table = data
+
         return model_param
 
     @beartype
@@ -2768,8 +2794,8 @@ class HipparcosAstrometry(EpochAstrometry):
 
         self.pm_ra = row["pmra_hip"]
         self.pm_dec = row["pmdec_hip"]
-        self.pm_ra_error = row["pmra_hip_error"]
-        self.pm_dec_error = row["pmdec_hip_error"]
+        # self.pm_ra_error = row["pmra_hip_error"]
+        # self.pm_dec_error = row["pmdec_hip_error"]
 
         # Conversion factor between angular proper motion and
         # tangential velocity. An object with a proper motion
