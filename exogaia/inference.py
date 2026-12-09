@@ -151,38 +151,14 @@ class HipparcosGaiaOrbitMap:
             (self.gaia_astrometry, pm_anomaly.hgca_epoch_gaia),
         ):
             table = epoch_astrom.data_table
-            err = table["centroid_pos_error_al"].to_numpy(dtype=float)
             year = table["obs_time_tcb"].to_numpy(dtype=float)
             sin_ang = table["sin_scan_ang"].to_numpy(dtype=float)
             cos_ang = table["cos_scan_ang"].to_numpy(dtype=float)
-            plx_fac = table["parallax_factor_al"].to_numpy(dtype=float)
-
-            design = np.column_stack(
-                [
-                    sin_ang,
-                    cos_ang,
-                    plx_fac,
-                    (year - hgca_epoch[0]) * sin_ang,
-                    (year - hgca_epoch[1]) * cos_ang,
-                ]
-            )
-
-            weighted_design = design / err[:, None] ** 2
-            proj = np.linalg.solve(design.T @ weighted_design, weighted_design.T)
+            proj = HipparcosGaiaPMAnomaly.mission_projection(epoch_astrom, hgca_epoch)
 
             fit_proj.append((year, sin_ang, cos_ang, proj))
 
-        cov_hg = hip.hgca_cov_hg
-        cov_hip = hip.hgca_cov_hip + cov_hg
-        cov_gaia = hip.hgca_cov_gaia + cov_hg
-        cov_joint = np.block([[cov_hip, cov_hg], [cov_hg, cov_gaia]])
-
-        obs_joint = np.concatenate(
-            (
-                hip.hgca_pm_hip - hip.hgca_pm_hg,
-                hip.hgca_pm_gaia - hip.hgca_pm_hg,
-            )
-        )
+        obs_joint, cov_joint = pm_anomaly.anomaly_observation(hip)
 
         cho_fac = cho_factor(cov_joint, lower=True)
 

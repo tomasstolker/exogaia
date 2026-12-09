@@ -10,6 +10,7 @@ from numbers import Real
 import matplotlib.pyplot as plt
 import numpy as np
 
+from astropy import units as u
 from astropy.time import Time
 from beartype import beartype, typing
 from corner import corner
@@ -101,12 +102,13 @@ class SamplingResults:
 
         self.n_params = self.samples.shape[-1]
 
-        # SamplingResults currently assumes the 12-parameter orbital model
-
-        if self.n_params != 12:
+        # Orbital parameters occupy the first 12 columns, followed by
+        # along-scan jitter when it was fitted.
+        self.jitter_idx = self.param_indices.get("jitter")
+        if (self.n_params, self.jitter_idx) not in ((12, None), (13, 12)):
             raise ValueError(
-                "SamplingResults currently expects 12 model "
-                f"parameters, but received {self.n_params}."
+                "Expected 12 orbital parameters with optional jitter "
+                "in the final column."
             )
 
         # The log-likelihood array should contain one value for each sample
@@ -188,6 +190,9 @@ class SamplingResults:
             r"$\omega$ (deg)",
             r"$\Omega$ (deg)",
         ]
+
+        if self.jitter_idx is not None:
+            self.labels.append(r"$\sigma_\mathrm{jit}$ (mas)")
 
         # Maximum likelihood and posterior
 
@@ -334,7 +339,8 @@ class SamplingResults:
             Dictionary with the true parameter values that
             will be included in the corner plot. No truths
             are included in the plot if the argument is
-            set to ``None``.
+            set to ``None``. Include ``jitter`` in mas to show
+            a reference value for fitted jitter.
         plot_file : str, None
             File name for the output plot. The plot is shown
             instead of stored if the argument is set to ``None``.
@@ -365,7 +371,11 @@ class SamplingResults:
         if truths is None:
             truths_new = None
         else:
-            truths_new = param_dict_to_list(truths)
+            orbit_truths = truths.copy()
+            orbit_truths.pop("jitter", None)
+            truths_new = list(param_dict_to_list(orbit_truths))
+            if self.jitter_idx is not None:
+                truths_new.append(truths.get("jitter"))
 
         # Convert per to log10(per)
 
@@ -383,7 +393,7 @@ class SamplingResults:
 
         # Convert inc, aop, pan from rad to deg
 
-        post_samples[:, 9:] = np.degrees(post_samples[:, 9:])
+        post_samples[:, 9:12] = np.degrees(post_samples[:, 9:12])
 
         if truths is not None:
             truths_new[9] = np.degrees(truths_new[9])
@@ -399,10 +409,11 @@ class SamplingResults:
             n_samples = post_samples.shape[0]
             companion_mass = np.zeros(n_samples)
 
-            # Create array of random primary masses with Gaussian distribution
-            # mean = primary_mass[0], std = primary_mass[1]
+            # Draw primary masses from a Gaussian distribution (Msun)
             random_primary_masses = np.random.normal(
-                loc=primary_mass[0], scale=primary_mass[1], size=n_samples
+                loc=primary_mass[0],
+                scale=primary_mass[1],
+                size=n_samples,
             )
 
             for i in range(n_samples):
@@ -413,7 +424,12 @@ class SamplingResults:
                     primary_mass=random_primary_masses[i],
                 )
 
+            # Convert companion masses from Msun to Mjup
+            companion_mass *= u.M_sun.to(u.M_jup)
+
             post_samples = np.column_stack((post_samples, companion_mass))
+            if truths_new is not None:
+                truths_new.append(None)
 
         # Quantiles for the 1D distributions (-1, 1 sigma)
 
@@ -470,9 +486,14 @@ class SamplingResults:
             "(deg)",
         ]
 
+        if self.jitter_idx is not None:
+            params.append(r"$\sigma_\mathrm{jit}$")
+            units.append("(mas)")
+
         if inc_companion_mass:
             params.append(r"$M_2$")
-            units.append(r"($M_\odot$)")
+            # units.append(r"($M_\odot$)")
+            units.append(r"($M_\mathrm{J}$)")
 
         # Build labels for corner plot
         labels = []
@@ -560,8 +581,6 @@ class SamplingResults:
 
         print_section("Plot residuals")
 
-        print(f"Number of samples: {n_samples}")
-
         # Epoch astrometry data
 
         obs_time = self.data_table["obs_time_tcb"].to_numpy()
@@ -572,10 +591,11 @@ class SamplingResults:
 
         max_idx = np.argmax(self.ln_like)
         best_param = self.samples[max_idx, :]
-        model_param = param_list_to_dict(best_param)
+        model_param = param_list_to_dict(best_param[:12])
 
         kepler_model = KeplerModel(
-            epoch_astrometry=self.epoch_astrometry, verbose=False
+            epoch_astrometry=self.epoch_astrometry,
+            verbose=False,
         )
 
         residuals = kepler_model.calc_residuals(model_param)
@@ -584,19 +604,46 @@ class SamplingResults:
 
         n_dof = len(obs_pos) - len(best_param)
 
-        # Reduced chi^2
+        # Chi-square, reduced chi-square, and UWE
 
-        chi2_red = np.sum(residuals**2 / obs_err**2) / n_dof
+        chi2 = np.sum((residuals / obs_err) ** 2)
 
-        # RUWE
-
-        if self.epoch_astrometry.sim_data:
-            # For simulated data, the uncertainties
-            # are already calibrated, so u0 = 1
-            ruwe = np.sqrt(chi2_red)
+        if n_dof > 0:
+            chi2_red = chi2 / n_dof
+            uwe = np.sqrt(chi2_red)
 
         else:
-            ruwe = np.sqrt(chi2_red) / self.epoch_astrometry.u0_norm
+            chi2_red = np.nan
+            uwe = np.nan
+
+        # Goodness-of-fit statistic
+
+        u0_norm = self.epoch_astrometry.u0_norm
+
+        if self.epoch_astrometry.sim_data:
+            # Simulated uncertainties are already calibrated
+            # and therefore u0 = 1.
+
+            statistic_name = "RUWE"
+            statistic_value = uwe
+
+        elif self.epoch_astrometry.gaia_release == "DR4":
+            # The catalogue normalization is not necessarily
+            # applicable after combining CCD measurements
+            # into individual FoV transits.
+
+            statistic_name = "UWE"
+            statistic_value = uwe
+
+        elif u0_norm is not None and np.isfinite(u0_norm) and u0_norm > 0.0:
+            # Apply the DR3 renormalization.
+
+            statistic_name = "RUWE"
+            statistic_value = uwe / u0_norm
+
+        else:
+            statistic_name = "UWE"
+            statistic_value = uwe
 
         # Random posterior samples
 
@@ -610,14 +657,43 @@ class SamplingResults:
             replace=False,
         )
 
-        fig = plt.figure(figsize=(6, 3))
+        # Print goodness-of-fit statistics
+
+        print(f"Number of samples: {n_samples}")
+        print(f"Number of observations: {len(obs_pos)}")
+        print(f"Number of free parameters: {len(best_param)}")
+        print(f"Degrees of freedom: {n_dof}")
+        print(f"Chi-square: {chi2:.3f}")
+        print(f"Reduced chi-square: {chi2_red:.3f}")
+        print(f"{statistic_name}: {statistic_value:.3f}")
+
+        if self.jitter_idx is not None:
+            jitter = best_param[self.jitter_idx]
+            obs_err = np.hypot(obs_err, jitter)
+            chi2_jitter = np.sum((residuals / obs_err) ** 2)
+            print(f"Maximum-likelihood jitter: {jitter:.4g} mas")
+            print(f"Chi-square including jitter: {chi2_jitter:.3f}")
+
+        # Create figure
+
+        fig, ax = plt.subplots(figsize=(6, 3))
+
+        ax.axhline(
+            0.0,
+            ls="--",
+            lw=0.8,
+            color="gray",
+            zorder=1,
+        )
+
+        # Residuals from random posterior samples
 
         for idx in sample_idx:
-            sample_param = param_list_to_dict(self.samples[idx])
+            sample_param = param_list_to_dict(self.samples[idx][:12])
 
             res_sample = kepler_model.calc_residuals(sample_param)
 
-            plt.plot(
+            ax.plot(
                 obs_time,
                 res_sample,
                 ls="none",
@@ -629,7 +705,9 @@ class SamplingResults:
                 zorder=0,
             )
 
-        plt.errorbar(
+        # Residuals from the maximum-likelihood sample
+
+        ax.errorbar(
             obs_time,
             residuals,
             yerr=obs_err,
@@ -644,54 +722,51 @@ class SamplingResults:
             zorder=2,
         )
 
-        plt.errorbar(
-            obs_time[0],
-            residuals[0],
-            yerr=obs_err[0],
-            ls="none",
-            marker="s",
-            ms=4.0,
-            mew=1.0,
-            elinewidth=1.0,
-            color="tab:green",
-            ecolor="black",
-            mec="black",
-            zorder=3,
-        )
+        # First and last observations in chronological order
 
-        plt.errorbar(
-            obs_time[-1],
-            residuals[-1],
-            yerr=obs_err[-1],
-            ls="none",
-            marker="s",
-            ms=4.0,
-            mew=1.0,
-            elinewidth=1.0,
-            color="tab:red",
-            ecolor="black",
-            mec="black",
-            zorder=3,
-        )
+        first_idx = np.argmin(obs_time)
+        last_idx = np.argmax(obs_time)
 
-        plt.text(
+        for idx, color in (
+            (first_idx, "tab:green"),
+            (last_idx, "tab:red"),
+        ):
+            ax.errorbar(
+                obs_time[idx],
+                residuals[idx],
+                yerr=obs_err[idx],
+                ls="none",
+                marker="s",
+                ms=4.0,
+                mew=1.0,
+                elinewidth=1.0,
+                color=color,
+                ecolor="black",
+                mec="black",
+                zorder=3,
+            )
+
+        # Goodness-of-fit annotation
+
+        ax.text(
             0.04,
             0.92,
-            f"RUWE = {ruwe:.3f}",
+            f"{statistic_name} = {statistic_value:.3f}",
             ha="left",
             va="center",
-            transform=plt.gca().transAxes,
+            transform=ax.transAxes,
             fontsize=12,
         )
 
-        plt.xlabel("Time (yr)")
-        plt.ylabel("Residuals (mas)")
+        ax.set_xlabel("Time (yr)")
+        ax.set_ylabel("Residuals (mas)")
 
         if plot_file is None:
             plt.show()
+
         else:
             print(f"\nOutput file: {plot_file}")
-            plt.savefig(plot_file)
+            fig.savefig(plot_file)
 
         return fig
 
@@ -752,6 +827,9 @@ class SamplingResults:
 
         max_idx = np.argmax(self.ln_like)
         best_param = self.samples[max_idx, :]
+
+        if self.jitter_idx is not None:
+            obs_err = np.hypot(obs_err, best_param[self.jitter_idx])
 
         print_section("Plot orbit")
 
@@ -856,7 +934,7 @@ class SamplingResults:
             )
 
         for sample_counter, sample_idx in enumerate(sample_indices):
-            sample_param = param_list_to_dict(self.samples[sample_idx])
+            sample_param = param_list_to_dict(self.samples[sample_idx][:12])
 
             obs_time_sample = np.linspace(
                 self.ref_epoch.tcb.jyear,
@@ -919,7 +997,7 @@ class SamplingResults:
 
         # Orbit with maximum likelihood
 
-        model_param = param_list_to_dict(best_param)
+        model_param = param_list_to_dict(best_param[:12])
 
         # Calculate full orbit for maximum-likelihood parameters
 
@@ -1141,7 +1219,7 @@ class SamplingResults:
                 )
 
             for sample_idx, sample_item in enumerate(self.samples):
-                sample_param = param_list_to_dict(sample_item)
+                sample_param = param_list_to_dict(sample_item[:12])
 
                 delta_ra_tmp, delta_dec_tmp = kepler_model.calc_orbit(
                     sample_param,

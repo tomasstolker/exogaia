@@ -1113,42 +1113,37 @@ class GaiaAstrometry(EpochAstrometry):
         if source_id is None:
             raise ValueError("Please provide a Gaia 'source_id'.")
 
-        source_id = int(source_id)
+        if isinstance(source_id, str):
+            source_id = int(source_id)
 
-        cache_file = (
-            Path.home() / ".exogaia" / f"gaia_{gaia_release.lower()}_200pc.parquet"
+        parquet_file = (
+            Path.home() / f".exogaia/gaia_{gaia_release.lower()}_200pc.parquet"
         )
 
         gaia_result = None
 
-        if cache_file.is_file():
-            id_type = pq.read_schema(cache_file).field("source_id").type
-
-            if pa.types.is_integer(id_type):
-                cache_id = source_id
-
-            elif pa.types.is_string(id_type) or pa.types.is_large_string(id_type):
-                cache_id = str(source_id)
-
-            else:
-                raise TypeError(
-                    f"The Gaia {gaia_release} Parquet source_id "
-                    "column must contain integer or string IDs."
-                )
-
-            # Filter by ID in Arrow so large Gaia IDs retain full precision
+        if parquet_file.is_file():
+            # Create a pyarrow Table containing rows with the source ID
 
             matches = pq.read_table(
-                cache_file,
-                filters=[("source_id", "=", cache_id)],
+                parquet_file,
+                filters=[("source_id", "=", source_id)],
             )
 
-            if matches.num_rows:
-                gaia_result = matches.slice(0, 1).to_pylist()[0]
+            if matches.num_rows > 0:
+                # Take the first matching row, convert to a one-element
+                # list of dictionaries, and extract the dictionary.
+                # The keys are the column names.
 
-        from_cache = gaia_result is not None
+                first_row_table = matches.slice(0, 1)
+                gaia_result = first_row_table.to_pylist()[0]
 
-        if not from_cache:
+        from_parquet = gaia_result is not None
+
+        if not from_parquet:
+            # Query parameters because Parquet table not present
+            # or source not found in the Parquet table.
+
             if self.login_esa:
                 credentials_file = Path.home() / ".gaia_credentials"
 
@@ -1200,6 +1195,7 @@ class GaiaAstrometry(EpochAstrometry):
                 dump_to_file=False,
                 verbose=False,
             )
+
             gaia_results = gaia_job.get_results()
 
             if len(gaia_results) == 0:
@@ -1214,12 +1210,12 @@ class GaiaAstrometry(EpochAstrometry):
         ref_epoch = 2016.0 if gaia_release == "DR3" else 2017.5
 
         if self.verbose:
-            print(f"Requested Gaia release: {gaia_release}")
+            print(f"Gaia release: {gaia_release}")
             print(f"Source ID: {source_id}")
             print(f"Reference epoch: J{ref_epoch:.1f}")
 
-            if from_cache:
-                print(f"\nSource parameters: {cache_file}")
+            if from_parquet:
+                print(f"\nSource parameters: {parquet_file}")
             else:
                 print(f"\nSource parameters: Gaia {gaia_release} query")
 

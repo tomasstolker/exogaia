@@ -64,6 +64,10 @@ Issues = "https://github.com/tomasstolker/exogaia/issues"
 
 [tool.setuptools]
 packages = ["exogaia"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+exogaia = ["data/*"]
 
 [tool.setuptools_scm]
 write_to = "exogaia/_version.py"

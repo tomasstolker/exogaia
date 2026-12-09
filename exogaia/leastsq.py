@@ -70,6 +70,7 @@ class LeastSquares:
         self.chi2 = None
         self.chi2_red = None
         self.n_dof = None
+        self.f2_stat = None
         self.fit_success = None
         self.jitter = None
         self.jitter_sigma = None
@@ -368,11 +369,14 @@ class LeastSquares:
             else:
                 ruwe = np.nan
 
-        # F2 estimator, which obeys a normal distribution N(0,1)
+        # F2 is approximately standard normal under the chi-square model
         # See Equation 1 in Halbwachs et al. (2023)
-        f2_stat = np.sqrt(9.0 * self.n_dof / 2.0) * (
-            self.chi2_red ** (1.0 / 3.0) + 2.0 / (9.0 * self.n_dof) - 1
-        )
+        if n_dof > 0:
+            self.f2_stat = np.sqrt(9.0 * n_dof / 2.0) * (
+                np.cbrt(self.chi2_red) + 2.0 / (9.0 * n_dof) - 1.0
+            )
+        else:
+            self.f2_stat = np.nan
 
         # Uncertainty inflation such that F2 will be zero
         # See Equation 2 in Halbwachs et al. (2023)
@@ -457,7 +461,7 @@ class LeastSquares:
         if verbose:
             print(f"Reduced chi^2 = {self.chi2_red:.3f}")
             print(f"RUWE = {ruwe:.3f}")
-            print(f"F2 estimator = {f2_stat:.3f}")
+            print(f"F2 estimator = {self.f2_stat:.3f}")
             print(f"Inflation factor = {infl_fact:.3f}")
 
             if sig_7param is not None:
