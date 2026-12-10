@@ -1549,6 +1549,9 @@ class GaiaAstrometry(EpochAstrometry):
         if data_url is None:
             # Request the source's epoch astrometry from the Gaia Archive
 
+            if self.verbose:
+                print()
+
             epoch_data = Gaia.load_data(
                 ids=[source_id],
                 data_release="Gaia DR4",
@@ -1735,9 +1738,6 @@ class GaiaAstrometry(EpochAstrometry):
             "ipd_error_al",
         ]
 
-        for item in float_columns:
-            data[item] = pd.to_numeric(data[item], errors="coerce").astype(np.float64)
-
         # Set the used by AGIS boolean flags
 
         data["used_by_agis_al"] = (
@@ -1771,8 +1771,11 @@ class GaiaAstrometry(EpochAstrometry):
             "obs_time_bary_corr",
         ]
 
-        valid = np.isfinite(data[finite_columns].to_numpy()).all(axis=1)
+        # Convert data to float64 array and set missing values to NaN
+        # Select only rows with finite values in each column
 
+        measurements = data[finite_columns].to_numpy(dtype=np.float64, na_value=np.nan)
+        valid = np.isfinite(measurements).all(axis=1)
         valid &= (data["centroid_pos_error_al"] > 0.0).to_numpy()
 
         data = data.loc[valid].copy()
