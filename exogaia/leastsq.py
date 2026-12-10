@@ -371,9 +371,9 @@ class LeastSquares:
 
         # F2 is approximately standard normal under the chi-square model
         # See Equation 1 in Halbwachs et al. (2023)
-        if n_dof > 0:
-            self.f2_stat = np.sqrt(9.0 * n_dof / 2.0) * (
-                np.cbrt(self.chi2_red) + 2.0 / (9.0 * n_dof) - 1.0
+        if self.n_dof > 0:
+            self.f2_stat = np.sqrt(9.0 * self.n_dof / 2.0) * (
+                np.cbrt(self.chi2_red) + 2.0 / (9.0 * self.n_dof) - 1.0
             )
         else:
             self.f2_stat = np.nan
