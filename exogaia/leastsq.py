@@ -36,6 +36,11 @@ class LeastSquares:
     parameter covariance matrix and RUWE are stored as the
     ``best_model``, ``best_param``, ``param_cov``, and ``ruwe``
     attributes after running any of the class methods.
+
+    The ``bic`` attribute starts at ``None`` and stores the
+    Bayesian information criterion of the latest successful
+    fit. Compare values for the same observations and
+    measurement uncertainties.
     """
 
     @beartype
@@ -69,6 +74,7 @@ class LeastSquares:
         self.ruwe = None
         self.chi2 = None
         self.chi2_red = None
+        self.bic = None
         self.n_dof = None
         self.f2_stat = None
         self.fit_success = None
@@ -356,6 +362,7 @@ class LeastSquares:
         # Reduced chi^2
         self.chi2 = fit_res @ self.inv_cov @ fit_res
         self.chi2_red = self.chi2 / self.n_dof
+        self.bic = self.chi2 + n_param * np.log(n_obs)
 
         # RUWE
         if self.epoch_astrometry.sim_data:
@@ -460,6 +467,7 @@ class LeastSquares:
 
         if verbose:
             print(f"Reduced chi^2 = {self.chi2_red:.3f}")
+            print(f"BIC = {self.bic:.3f}")
             print(f"RUWE = {ruwe:.3f}")
             print(f"F2 estimator = {self.f2_stat:.3f}")
             print(f"Inflation factor = {infl_fact:.3f}")
@@ -1469,6 +1477,7 @@ class LeastSquares:
         time of periastron. For each combination, the Kepler equation
         is solved and the five astrometric parameters and four
         Thiele-Innes constants are optimized with linear least squares.
+        The BIC of the best grid point counts all twelve parameters.
 
         Parameters
         ----------
@@ -1681,11 +1690,14 @@ class LeastSquares:
             1.0 / 3.0
         )
 
+        bic = global_chi2 + global_param.size * np.log(obs_pos.size)
+
         # Print best-fit parameters
 
         if verbose:
             print(f"\nBest-fit chi-square = {global_chi2:.3f}")
             print(f"Best-fit reduced chi-square = {global_chi2_red:.3f}")
+            print(f"Best-fit BIC = {bic:.3f}")
             print(f"Best-fit UWE = {np.sqrt(global_chi2_red):.3f}")
 
             if np.isfinite(global_ruwe):
@@ -1752,6 +1764,7 @@ class LeastSquares:
         self.ruwe = global_ruwe
         self.chi2 = global_chi2
         self.chi2_red = global_chi2_red
+        self.bic = bic
         self.n_dof = global_n_dof
 
         # Do not retain the covariance from the five-parameter fit
@@ -2137,6 +2150,11 @@ class LeastSquares:
             self.n_dof = fit_residuals.size - self.best_param.size
             self.chi2_red = self.chi2 / self.n_dof
 
+            # Include the change in Gaussian normalization when fitting jitter.
+            self.bic = self.chi2 + self.best_param.size * np.log(fit_residuals.size)
+            if inc_jitter:
+                self.bic += np.log(fit_var / obs_err**2).sum()
+
             # Calculate companion mass (Msun)
 
             f_mass, mass_2 = calc_mass_from_sma(
@@ -2171,6 +2189,7 @@ class LeastSquares:
             if verbose:
                 print(f"Chi^2: {self.chi2:.3f}")
                 print(f"Reduced chi^2: {self.chi2_red:.3f}")
+                print(f"BIC: {self.bic:.3f}")
                 print(f"UWE: {uwe:.3f}")
 
                 if self.ruwe is not None:

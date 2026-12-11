@@ -1116,6 +1116,13 @@ class GaiaAstrometry(EpochAstrometry):
         if isinstance(source_id, str):
             source_id = int(source_id)
 
+        ref_epoch = 2016.0 if gaia_release == "DR3" else 2017.5
+
+        if self.verbose:
+            print(f"Gaia release: {gaia_release}")
+            print(f"Source ID: {source_id}")
+            print(f"Reference epoch: J{ref_epoch:.1f}")
+
         parquet_file = (
             Path.home() / f".exogaia/gaia_{gaia_release.lower()}_200pc.parquet"
         )
@@ -1210,10 +1217,6 @@ class GaiaAstrometry(EpochAstrometry):
         ref_epoch = 2016.0 if gaia_release == "DR3" else 2017.5
 
         if self.verbose:
-            print(f"Gaia release: {gaia_release}")
-            print(f"Source ID: {source_id}")
-            print(f"Reference epoch: J{ref_epoch:.1f}")
-
             if from_parquet:
                 print(f"\nSource parameters: {parquet_file}")
             else:
@@ -1546,55 +1549,8 @@ class GaiaAstrometry(EpochAstrometry):
 
             return pd.DataFrame(columns)
 
-        if data_url is None:
-            # Request the source's epoch astrometry from the Gaia Archive
+        if data_url is not None:
 
-            if self.verbose:
-                print()
-
-            epoch_data = Gaia.load_data(
-                ids=[source_id],
-                data_release="Gaia DR4",
-                data_structure="DATAMODEL_GAIA",
-                retrieval_type="EPOCH_ASTROMETRY",
-                format="votable",
-                verbose=self.verbose,
-            )
-
-            data_frames = []
-            for tables in epoch_data.values():
-                for table in tables:
-                    # Use Gaia's column names when converting a VOTable
-
-                    if isinstance(table, TableElement):
-                        table = table.to_table(use_names_over_ids=True)
-
-                    missing_columns = set(data_columns) - set(table.colnames)
-
-                    if missing_columns:
-                        raise ValueError(
-                            "Missing columns in Gaia DR4 epoch "
-                            f"astrometry: {sorted(missing_columns)}"
-                        )
-
-                    if len(table):
-                        data_frames.append(
-                            to_frame(
-                                {name: table[name].tolist() for name in data_columns}
-                            )
-                        )
-
-            if not data_frames:
-                raise ValueError(
-                    "No Gaia DR4 epoch astrometry was "
-                    f"returned for source {source_id}."
-                )
-
-            # Combine the tables returned by the archive
-
-            data = pd.concat(data_frames, ignore_index=True)
-
-        else:
             # Read the Parquet dataset from a local directory or an HTTP URL
 
             remote = data_url.startswith(("http://", "https://"))
@@ -1659,15 +1615,70 @@ class GaiaAstrometry(EpochAstrometry):
                 dataset_dir = Path(data_url)
                 read_matches(lambda path: dataset_dir / path)
 
-            if not matches:
-                raise LookupError(
-                    f"Gaia DR4 source {source_id} was not found at {base_url}."
+            if matches:
+                # Combine all rows found for this source
+
+                table = pa.concat_tables(matches)
+                data = to_frame(
+                    {name: table[name].to_pylist() for name in data_columns}
                 )
 
-            # Combine all rows found for this source
+            else:
+                data = None
 
-            table = pa.concat_tables(matches)
-            data = to_frame({name: table[name].to_pylist() for name in data_columns})
+                warnings.warn(
+                    f"Gaia DR4 source {source_id} was not found at {base_url}"
+                )
+
+        if data_url is None or data is None:
+            # Query the epoch astrometry from the Gaia archive.
+            # Also when data_utl was provided but the source is not
+            # found, because it is fainter than G = 16 mag.
+
+            if self.verbose:
+                print()
+
+            epoch_data = Gaia.load_data(
+                ids=[source_id],
+                data_release="Gaia DR4",
+                data_structure="DATAMODEL_GAIA",
+                retrieval_type="EPOCH_ASTROMETRY",
+                format="votable",
+                verbose=self.verbose,
+            )
+
+            data_frames = []
+            for tables in epoch_data.values():
+                for table in tables:
+                    # Use Gaia's column names when converting a VOTable
+
+                    if isinstance(table, TableElement):
+                        table = table.to_table(use_names_over_ids=True)
+
+                    missing_columns = set(data_columns) - set(table.colnames)
+
+                    if missing_columns:
+                        raise ValueError(
+                            "Missing columns in Gaia DR4 epoch "
+                            f"astrometry: {sorted(missing_columns)}"
+                        )
+
+                    if len(table):
+                        data_frames.append(
+                            to_frame(
+                                {name: table[name].tolist() for name in data_columns}
+                            )
+                        )
+
+            if not data_frames:
+                raise ValueError(
+                    "No Gaia DR4 epoch astrometry was "
+                    f"returned for source {source_id}."
+                )
+
+            # Combine the tables returned by the archive
+
+            data = pd.concat(data_frames, ignore_index=True)
 
         # Index CCD slots within each transit (0 = SM, 1–9 = AF1–AF9)
 

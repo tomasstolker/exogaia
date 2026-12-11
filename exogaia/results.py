@@ -15,7 +15,7 @@ from astropy.time import Time
 from beartype import beartype, typing
 from corner import corner
 from matplotlib.figure import Figure
-from scipy.stats import gaussian_kde, norm
+from scipy.stats import gaussian_kde, norm, truncnorm
 
 from exogaia.models import KeplerModel
 from exogaia.utils import (
@@ -102,15 +102,6 @@ class SamplingResults:
 
         self.n_params = self.samples.shape[-1]
 
-        # Orbital parameters occupy the first 12 columns, followed by
-        # along-scan jitter when it was fitted.
-        self.jitter_idx = self.param_indices.get("jitter")
-        if (self.n_params, self.jitter_idx) not in ((12, None), (13, 12)):
-            raise ValueError(
-                "Expected 12 orbital parameters with optional jitter "
-                "in the final column."
-            )
-
         # The log-likelihood array should contain one value for each sample
 
         expected_ln_like_shape = self.samples.shape[:-1]
@@ -122,7 +113,12 @@ class SamplingResults:
                 f"but received {self.ln_like.shape}."
             )
 
-        print(f"Number of parameters: {self.n_params}")
+        if self.epoch_astrometry.__class__.__name__ == "GaiaAstrometry":
+            print(f"Gaia release: {self.epoch_astrometry.gaia_release}")
+            print(f"Source ID: {self.epoch_astrometry.source_id}")
+
+        print(f"Primary mass: {self.epoch_astrometry.primary_mass[0]} +/- {self.epoch_astrometry.primary_mass[1]}")
+        print(f"\nNumber of parameters: {self.n_params}")
         print(f"Samples shape: {self.samples.shape}")
 
         # Validate burnin
@@ -191,8 +187,16 @@ class SamplingResults:
             r"$\Omega$ (deg)",
         ]
 
-        if self.jitter_idx is not None:
+        if "jitter" in self.param_indices:
             self.labels.append(r"$\sigma_\mathrm{jit}$ (mas)")
+
+        if "accel_ra" in self.param_indices:
+            self.labels.append(r"$a_{\alpha*}$ (mas/yr$^2$)")
+            self.labels.append(r"$a_{\delta}$ (mas/yr$^2$)")
+
+        if "jerk_ra" in self.param_indices:
+            self.labels.append(r"$j_{\alpha*}$ (mas/yr$^3$)")
+            self.labels.append(r"$j_{\delta}$ (mas/yr$^3$)")
 
         # Maximum likelihood and posterior
 
@@ -370,12 +374,31 @@ class SamplingResults:
 
         if truths is None:
             truths_new = None
+
         else:
             orbit_truths = truths.copy()
             orbit_truths.pop("jitter", None)
+            orbit_truths.pop("accel_ra", None)
+            orbit_truths.pop("accel_dec", None)
+            orbit_truths.pop("jerk_ra", None)
+            orbit_truths.pop("jerk_dec", None)
+
             truths_new = list(param_dict_to_list(orbit_truths))
-            if self.jitter_idx is not None:
-                truths_new.append(truths.get("jitter"))
+
+            if "jitter" in self.param_indices:
+                truths_new.append(truths["jitter"])
+
+            if "accel_ra" in self.param_indices:
+                truths_new.append(truths["accel_ra"])
+
+            if "accel_dec" in self.param_indices:
+                truths_new.append(truths["accel_dec"])
+
+            if "jerk_ra" in self.param_indices:
+                truths_new.append(truths["jerk_ra"])
+
+            if "jerk_dec" in self.param_indices:
+                truths_new.append(truths["jerk_dec"])
 
         # Convert per to log10(per)
 
@@ -410,9 +433,14 @@ class SamplingResults:
             companion_mass = np.zeros(n_samples)
 
             # Draw primary masses from a Gaussian distribution (Msun)
-            random_primary_masses = np.random.normal(
-                loc=primary_mass[0],
-                scale=primary_mass[1],
+
+            mean, sigma = primary_mass
+
+            random_primary_masses = truncnorm.rvs(
+                a=-mean / sigma,
+                b=np.inf,
+                loc=mean,
+                scale=sigma,
                 size=n_samples,
             )
 
@@ -486,9 +514,25 @@ class SamplingResults:
             "(deg)",
         ]
 
-        if self.jitter_idx is not None:
+        if "jitter" in self.param_indices:
             params.append(r"$\sigma_\mathrm{jit}$")
             units.append("(mas)")
+
+        if "accel_ra" in self.param_indices:
+            params.append(r"$a_{\alpha*}$")
+            units.append(r"(mas/yr$^2$)")
+
+        if "accel_dec" in self.param_indices:
+            params.append(r"$a_{\delta}$")
+            units.append(r"(mas/yr$^2$)")
+
+        if "jerk_ra" in self.param_indices:
+            params.append(r"$a_{\alpha*}$")
+            units.append(r"(mas/yr$^3$)")
+
+        if "jerk_dec" in self.param_indices:
+            params.append(r"$j_{\delta}$")
+            units.append(r"(mas/yr$^3$)")
 
         if inc_companion_mass:
             params.append(r"$M_2$")
@@ -549,6 +593,21 @@ class SamplingResults:
 
         return fig
 
+    def _calc_residuals(
+        self, kepler_model: KeplerModel, sample: np.ndarray
+    ) -> np.ndarray:
+        residuals = kepler_model.calc_residuals(param_list_to_dict(sample[:12]))
+        if "accel_ra" in self.param_indices:
+            time = self.data_table["relative_time_year"].to_numpy()
+            scan = self.data_table[["sin_scan_ang", "cos_scan_ang"]].to_numpy()
+            accel_idx = self.param_indices["accel_ra"]
+            accel = scan @ sample[accel_idx : accel_idx + 2]
+            residuals = residuals - 0.5 * time**2 * accel
+            if "jerk_ra" in self.param_indices:
+                jerk_idx = self.param_indices["jerk_ra"]
+                residuals -= time**3 / 6.0 * (scan @ sample[jerk_idx : jerk_idx + 2])
+        return residuals
+
     @beartype
     def plot_residuals(
         self,
@@ -591,14 +650,13 @@ class SamplingResults:
 
         max_idx = np.argmax(self.ln_like)
         best_param = self.samples[max_idx, :]
-        model_param = param_list_to_dict(best_param[:12])
 
         kepler_model = KeplerModel(
             epoch_astrometry=self.epoch_astrometry,
             verbose=False,
         )
 
-        residuals = kepler_model.calc_residuals(model_param)
+        residuals = self._calc_residuals(kepler_model, best_param)
 
         # Number of degrees of freedom
 
@@ -667,8 +725,8 @@ class SamplingResults:
         print(f"Reduced chi-square: {chi2_red:.3f}")
         print(f"{statistic_name}: {statistic_value:.3f}")
 
-        if self.jitter_idx is not None:
-            jitter = best_param[self.jitter_idx]
+        if "jitter" in self.param_indices:
+            jitter = best_param[self.param_indices["jitter"]]
             obs_err = np.hypot(obs_err, jitter)
             chi2_jitter = np.sum((residuals / obs_err) ** 2)
             print(f"Maximum-likelihood jitter: {jitter:.4g} mas")
@@ -689,9 +747,7 @@ class SamplingResults:
         # Residuals from random posterior samples
 
         for idx in sample_idx:
-            sample_param = param_list_to_dict(self.samples[idx][:12])
-
-            res_sample = kepler_model.calc_residuals(sample_param)
+            res_sample = self._calc_residuals(kepler_model, self.samples[idx])
 
             ax.plot(
                 obs_time,
@@ -782,6 +838,9 @@ class SamplingResults:
         """
         Plot the maximum-likelihood photocenter orbit together with
         random orbits drawn from the posterior distribution.
+        For photocenter fits with acceleration or jerk, the epoch
+        astrometry is corrected for the maximum-likelihood trend. The
+        curves and positions at ``marker_time`` show the Keplerian orbit.
 
         Parameters
         ----------
@@ -828,8 +887,8 @@ class SamplingResults:
         max_idx = np.argmax(self.ln_like)
         best_param = self.samples[max_idx, :]
 
-        if self.jitter_idx is not None:
-            obs_err = np.hypot(obs_err, best_param[self.jitter_idx])
+        if "jitter" in self.param_indices:
+            obs_err = np.hypot(obs_err, best_param[self.param_indices["jitter"]])
 
         print_section("Plot orbit")
 
@@ -865,6 +924,11 @@ class SamplingResults:
         kepler_model = KeplerModel(
             epoch_astrometry=self.epoch_astrometry, verbose=False
         )
+
+        ref_jyear = self.ref_epoch.tcb.jyear
+
+        def get_plot_times(params, n_points):
+            return np.linspace(ref_jyear, ref_jyear + params["per"] / 365.25, n_points)
 
         @beartype
         def get_orbit_scaling(
@@ -927,20 +991,20 @@ class SamplingResults:
         # Create array of random primary masses for uncertainty propagation
 
         if show_companion:
-            primary_masses = np.random.normal(
-                loc=self.epoch_astrometry.primary_mass[0],
-                scale=self.epoch_astrometry.primary_mass[1],
+            mean, sigma = self.epoch_astrometry.primary_mass
+
+            primary_masses = truncnorm.rvs(
+                a=-mean / sigma,
+                b=np.inf,
+                loc=mean,
+                scale=sigma,
                 size=n_samples,
             )
 
         for sample_counter, sample_idx in enumerate(sample_indices):
-            sample_param = param_list_to_dict(self.samples[sample_idx][:12])
+            sample_param = param_list_to_dict(self.samples[sample_idx, :12])
 
-            obs_time_sample = np.linspace(
-                self.ref_epoch.tcb.jyear,
-                self.ref_epoch.tcb.jyear + sample_param["per"] / 365.25,
-                500,
-            )
+            obs_time_sample = get_plot_times(sample_param, 500)
 
             delta_ra_sample, delta_dec_sample = kepler_model.calc_orbit(
                 sample_param,
@@ -967,11 +1031,7 @@ class SamplingResults:
         # Orbit with true parameters
 
         if truths is not None:
-            obs_time_truth = np.linspace(
-                self.ref_epoch.tcb.jyear,
-                self.ref_epoch.tcb.jyear + truths["per"] / 365.25,
-                10000,
-            )
+            obs_time_truth = get_plot_times(truths, 10000)
 
             delta_ra_truth, delta_dec_truth = kepler_model.calc_orbit(
                 truths,
@@ -1001,11 +1061,7 @@ class SamplingResults:
 
         # Calculate full orbit for maximum-likelihood parameters
 
-        obs_time_full = np.linspace(
-            self.ref_epoch.tcb.jyear,
-            self.ref_epoch.tcb.jyear + best_param[5] / 365.25,
-            10000,
-        )
+        obs_time_full = get_plot_times(model_param, 10000)
 
         delta_ra_full, delta_dec_full = kepler_model.calc_orbit(
             model_param, obs_time=obs_time_full
@@ -1121,7 +1177,7 @@ class SamplingResults:
         #     )
 
         delta_ra, delta_dec = kepler_model.calc_orbit(model_param, obs_time=None)
-        residuals = kepler_model.calc_residuals(model_param)
+        residuals = self._calc_residuals(kepler_model, best_param)
 
         if show_companion:
             scaling = get_orbit_scaling(model_param)
@@ -1129,7 +1185,7 @@ class SamplingResults:
             delta_ra = delta_ra * scaling
             delta_dec = delta_dec * scaling
 
-        # Plot epoch astrometry data points with photocenter orbit
+        # Place the trend-corrected along-scan residuals on the Keplerian orbit.
 
         if not show_companion:
             for i, res_item in enumerate(residuals):
@@ -1206,15 +1262,19 @@ class SamplingResults:
             if isinstance(marker_time, str):
                 marker_time = Time(marker_time, format="isot", scale="utc")
 
-            marker_jyear = marker_time.tcb.jyear
+            marker_jyear = np.array([marker_time.tcb.jyear])
 
             delta_ra_post = np.empty(self.samples.shape[0])
             delta_dec_post = np.empty(self.samples.shape[0])
 
             if show_companion:
-                primary_masses = np.random.normal(
-                    loc=self.epoch_astrometry.primary_mass[0],
-                    scale=self.epoch_astrometry.primary_mass[1],
+                mean, sigma = self.epoch_astrometry.primary_mass
+
+                primary_masses = truncnorm.rvs(
+                    a=-mean / sigma,
+                    b=np.inf,
+                    loc=mean,
+                    scale=sigma,
                     size=self.samples.shape[0],
                 )
 
@@ -1223,7 +1283,7 @@ class SamplingResults:
 
                 delta_ra_tmp, delta_dec_tmp = kepler_model.calc_orbit(
                     sample_param,
-                    obs_time=np.array([marker_jyear]),
+                    obs_time=marker_jyear,
                 )
 
                 if show_companion:
@@ -1317,7 +1377,7 @@ class SamplingResults:
             if truths is not None:
                 delta_ra_marker, delta_dec_marker = kepler_model.calc_orbit(
                     truths,
-                    obs_time=np.array([marker_jyear]),
+                    obs_time=marker_jyear,
                 )
 
                 if show_companion:
@@ -1343,7 +1403,7 @@ class SamplingResults:
 
             delta_ra_marker, delta_dec_marker = kepler_model.calc_orbit(
                 model_param,
-                obs_time=np.array([marker_jyear]),
+                obs_time=marker_jyear,
             )
 
             if show_companion:
