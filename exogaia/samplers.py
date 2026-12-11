@@ -47,6 +47,9 @@ class NestedSampler:
         hipparcos_astrometry: typing.Optional[HipparcosAstrometry] = None,
         hgca_gaia_astrometry: typing.Optional[GaiaAstrometry] = None,
         fit_jitter: bool = False,
+        fit_acceleration: bool = False,
+        fit_jerk: bool = False,
+        wrap_params: bool = False,
     ) -> None:
         """
         Parameters
@@ -82,6 +85,24 @@ class NestedSampler:
         fit_jitter : bool
             Fit additive along-scan jitter in mas (default: False).
             The jitter applies to each row of the epoch data table.
+        fit_acceleration : bool
+            Fit an additional acceleration due to an outer companion
+            (default: False). The default priors in RA and DEC are
+            uniform on [-10, 10] mas/y^2. Combining with
+            ``hgca_gaia_astrometry`` is not yet supported.
+        fit_jerk : bool
+            Fit an additional acceleration and jerk due to an outer
+            companion (default: False). The default priors in RA and DEC
+            are uniform on [-10, 10] mas/y^2 for the acceleration and
+            uniform on [-10, 10] mas/y^3 for the jerk. Combining with
+            ``hgca_gaia_astrometry`` is not yet supported.
+        wrap_params : bool
+            Treat the tau, aop, and pan prior bounds as periodic. This can
+            improve posterior sampling when a mode straddles the boundary,
+            but may increase runtime. Alternatively, shift the prior interval
+            for the affected parameter in a second run so the mode lies away
+            from the bounds, keeping the interval width fixed. Priors are
+            stored as dictionary in the ``priors`` attribute of the class.
 
         Returns
         -------
@@ -96,6 +117,11 @@ class NestedSampler:
         self.primary_mass = epoch_astrometry.primary_mass
         self.least_squares = least_squares
         self.restrict_node = restrict_node
+        self.wrap_params = wrap_params
+
+        if self.data_table is None:
+            raise ValueError("Retrieve epoch astrometry before fitting")
+
         self.hipparcos_astrometry = hipparcos_astrometry
         self.hgca_gaia_astrometry = hgca_gaia_astrometry
         self.hgca_model = None
@@ -106,6 +132,9 @@ class NestedSampler:
 
         if hipparcos_astrometry is None and hgca_gaia_astrometry is not None:
             raise ValueError("HGCA Gaia data require Hipparcos astrometry.")
+
+        if (fit_acceleration or fit_jerk) and hipparcos_astrometry is not None:
+            raise ValueError("Acceleration and jerk are supported for epoch-only fits.")
 
         if hipparcos_astrometry is not None:
             if not isinstance(epoch_astrometry, GaiaAstrometry):
@@ -238,6 +267,42 @@ class NestedSampler:
         if fit_jitter:
             self.param_indices["jitter"] = len(self.param_indices)
 
+        self.trend_basis = None
+
+        if fit_acceleration or fit_jerk:
+            # Project the RA and Dec terms of the acceleration and
+            # optionally jerk along the scan direction
+
+            obs_time = self.data_table["relative_time_year"].to_numpy()
+            sin_scan_ang = self.data_table["sin_scan_ang"].to_numpy()
+            cos_scan_ang = self.data_table["cos_scan_ang"].to_numpy()
+
+            accel_ra = obs_time**2 / 2.0 * sin_scan_ang
+            accel_dec = obs_time**2 / 2.0 * cos_scan_ang
+
+            trend_terms = [accel_ra, accel_dec]
+
+            self.param_indices["accel_ra"] = len(self.param_indices)
+            self.priors["accel_ra"] = UniformPrior(-10.0, 10.0)  # (mas/yr^2)
+
+            self.param_indices["accel_dec"] = len(self.param_indices)
+            self.priors["accel_dec"] = UniformPrior(-10.0, 10.0)  # (mas/yr^2)
+
+            if fit_jerk:
+                jerk_ra = obs_time**3 / 6.0 * sin_scan_ang
+                jerk_dec = obs_time**3 / 6.0 * cos_scan_ang
+
+                trend_terms.append(jerk_ra)
+                trend_terms.append(jerk_dec)
+
+                self.param_indices["jerk_ra"] = len(self.param_indices)
+                self.priors["jerk_ra"] = UniformPrior(-10.0, 10.0)  # (mas/yr^3)
+
+                self.param_indices["jerk_dec"] = len(self.param_indices)
+                self.priors["jerk_dec"] = UniformPrior(-10.0, 10.0)  # (mas/yr^3)
+
+            self.trend_basis = np.column_stack(trend_terms)
+
         # Number of model parameters
         self.n_params = len(self.param_indices)
 
@@ -246,6 +311,15 @@ class NestedSampler:
             f"+/- {self.primary_mass[1]:.2f}"
         )
         print(f"Number of parameters: {self.n_params}")
+
+        if fit_jerk:
+            print(f"\nFit acceleration: {fit_acceleration}")
+        else:
+            print(f"\nFit acceleration: {fit_acceleration}")
+
+        print(f"Fit jerk: {fit_jerk}")
+        print(f"Restrict node: {self.restrict_node}")
+        print(f"Wrap parameters: {self.wrap_params}")
 
         print("\nPriors:")
         for key, value in self.priors.items():
@@ -385,7 +459,7 @@ class NestedSampler:
             Parameter values transformed according to the priors.
         """
 
-        cube = np.asarray(unit_cube, dtype=float).copy()
+        cube = np.array(unit_cube).copy()
 
         for param_name, param_idx in self.param_indices.items():
             cube[param_idx] = self.priors[param_name].transform_samples(
@@ -403,7 +477,7 @@ class NestedSampler:
         ----------
         params : LP_c_double
             Model parameters in physical units after the prior
-            transform. Includes the along-scan jitter if it is sampled.
+            transform, including any sampled jitter or outer trend.
 
         Returns
         -------
@@ -416,6 +490,10 @@ class NestedSampler:
 
         model_param = param_list_to_dict(params[:12])
         delta_eta = self.kepler_model.calc_1d_model(model_param)
+
+        if self.trend_basis is not None:
+            accel_idx = self.param_indices.get("accel_ra")
+            delta_eta = delta_eta + self.trend_basis @ params[accel_idx:]
 
         if not np.all(np.isfinite(delta_eta)):
             warnings.warn("Non-finite along-scan model prediction")
@@ -638,7 +716,24 @@ class NestedSampler:
 
             return self.log_likelihood(param_list)
 
+        # Optionally set wrapped parameters
+        # PyMultiNest passes the flags as C integers
+
+        if self.wrap_params:
+            wrapped_params = []
+            for param_item in self.param_indices:
+                if param_item in {"tau", "aop"}:
+                    wrapped_params.append(1)
+                elif not self.restrict_node and param_item == "pan":
+                    wrapped_params.append(1)
+                else:
+                    wrapped_params.append(0)
+
+        else:
+            wrapped_params = None
+
         # Run sampling with MultiNest
+
         pymultinest.run(
             log_like_multinest,
             log_prior_multinest,
@@ -646,10 +741,12 @@ class NestedSampler:
             outputfiles_basename=self.output_folder,
             resume=resume,
             n_live_points=n_live_points,
+            wrapped_params=wrapped_params,
             **kwargs_multinest,
         )
 
         # MultiNest analyzer
+
         analyzer = pymultinest.analyse.Analyzer(
             n_params=self.n_params,
             outputfiles_basename=self.output_folder,
@@ -658,21 +755,26 @@ class NestedSampler:
 
         # Get a dictionary with ln(Z), the individual modes and
         # the parameters quantiles of the parameter posteriors
+
         sampling_stats = analyzer.get_stats()
 
         # Posterior samples
+
         samples = analyzer.get_equal_weighted_posterior()
 
         # Last column is the log-likelihood
+
         ln_like = samples[:, -1]
         samples = samples[:, :-1]
 
         # Nested sampling log-evidence
+
         self.ln_z = sampling_stats["nested sampling global log-evidence"]
         self.ln_z_error = sampling_stats["nested sampling global log-evidence error"]
         print(f"\nNested Sampling ln(Z) = {self.ln_z:.2f} +/- {self.ln_z_error:.2f}")
 
         # Nested importance sampling log-evidence
+
         imp_ln_z = sampling_stats["nested importance sampling global log-evidence"]
         imp_ln_z_error = sampling_stats[
             "nested importance sampling global log-evidence error"
