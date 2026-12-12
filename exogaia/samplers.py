@@ -353,8 +353,8 @@ class NestedSampler:
         self.priors["ra_offset"] = UniformPrior(-100.0, 100.0)
         self.priors["dec_offset"] = UniformPrior(-100.0, 100.0)
         self.priors["parallax"] = UniformPrior(0.0, 100.0)
-        self.priors["pmra"] = UniformPrior(-200.0, 200.0)
-        self.priors["pmdec"] = UniformPrior(-200.0, 200.0)
+        self.priors["pmra"] = UniformPrior(-500.0, 500.0)
+        self.priors["pmdec"] = UniformPrior(-500.0, 500.0)
 
         # Default orbit priors
 
@@ -1259,8 +1259,8 @@ class MCMCSampler:
         self.priors["ra_offset"] = UniformPrior(-100.0, 100.0)
         self.priors["dec_offset"] = UniformPrior(-100.0, 100.0)
         self.priors["parallax"] = UniformPrior(0.0, 100.0)
-        self.priors["pmra"] = UniformPrior(-200.0, 200.0)
-        self.priors["pmdec"] = UniformPrior(-200.0, 200.0)
+        self.priors["pmra"] = UniformPrior(-500.0, 500.0)
+        self.priors["pmdec"] = UniformPrior(-500.0, 500.0)
 
         # Default orbit priors
 

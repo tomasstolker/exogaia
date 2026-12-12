@@ -15,7 +15,7 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.colorbar import Colorbar
 from matplotlib.figure import Figure
 from scipy.linalg import cho_factor, cho_solve
-from scipy.optimize import minimize, least_squares
+from scipy.optimize import minimize, minimize_scalar, least_squares
 from scipy.stats import chi2, norm
 from tqdm.auto import tqdm
 
@@ -72,6 +72,7 @@ class LeastSquares:
         self.best_param = None
         self.param_cov = None
         self.ruwe = None
+        self.ruwe_effective = None
         self.chi2 = None
         self.chi2_red = None
         self.bic = None
@@ -1471,13 +1472,17 @@ class LeastSquares:
         plot_file: typing.Optional[str] = None,
         verbose: bool = True,
         n_sigma: typing.Optional[typing.Sequence[Real]] = None,
+        fit_jitter: bool = False,
     ) -> typing.Optional[Figure]:
         """
         Explore a grid of orbital period, eccentricity, and relative
         time of periastron. For each combination, the Kepler equation
         is solved and the five astrometric parameters and four
         Thiele-Innes constants are optimized with linear least squares.
-        The BIC of the best grid point counts all twelve parameters.
+        With jitter enabled, each weighted linear fit is repeated as needed
+        to optimize the extra noise amplitude. The best grid point minimizes
+        the Gaussian deviance. The BIC counts all twelve orbit parameters
+        and, when fitted, one jitter parameter.
 
         Parameters
         ----------
@@ -1492,7 +1497,9 @@ class LeastSquares:
             or 'chi2_param', to plot a map of the parameter
             confidence, :math:`\\chi^2 - \\chi^2_\\mathrm{min}`
             (default: 'chi2_det'). If the RUWE normalization is
-            unavailable, 'ruwe' falls back to 'uwe'.
+            unavailable, 'ruwe' falls back to 'uwe'. With jitter enabled,
+            the two chi-square maps use Gaussian likelihood-ratio differences.
+            The UWE and RUWE maps use the formal measurement uncertainties.
         plot_file : str, None
             File name of the plot with the results. No plot
             is created when the argument is set to ``None``.
@@ -1502,6 +1509,11 @@ class LeastSquares:
             Gaussian-equivalent significance levels for the
             confidence contours when ``map_type="chi2_param"``.
             If ``None``, 1, 3, and 5 sigma contours are used.
+        fit_jitter : bool
+            Fit a common along-scan jitter amplitude between 0 and 10 mas
+            at each grid point, adding it in quadrature to the formal
+            uncertainties. The five-parameter reference fit used for the
+            detection map also fits jitter. Default is ``False``.
 
         Returns
         -------
@@ -1510,8 +1522,9 @@ class LeastSquares:
             ``plot_file`` is set to ``None``.
         """
 
+        n_param = 12 + int(fit_jitter)
         if verbose:
-            print_section("Orbit grid (12-parameters)")
+            print_section(f"Orbit grid ({n_param} parameters)")
 
         if map_type not in ["uwe", "ruwe", "chi2_det", "chi2_param"]:
             raise ValueError(
@@ -1522,10 +1535,12 @@ class LeastSquares:
         if n_points < 2:
             raise ValueError("The number of grid points must be at least 2.")
 
-        if map_type == "ruwe" and not self.epoch_astrometry.sim_data:
-            u0_norm = self.epoch_astrometry.u0_norm
-
-            if u0_norm is None:
+        u0_norm = (
+            1.0 if self.epoch_astrometry.sim_data else self.epoch_astrometry.u0_norm
+        )
+        if u0_norm is None or not np.isfinite(u0_norm) or u0_norm <= 0.0:
+            u0_norm = None
+            if map_type == "ruwe":
                 warnings.warn(
                     "RUWE normalization is unavailable. Plotting UWE instead.",
                 )
@@ -1545,20 +1560,102 @@ class LeastSquares:
         cos_scan_ang = self.data_table["cos_scan_ang"].to_numpy()
         par_fac = self.data_table["parallax_factor_al"].to_numpy()
 
-        if obs_pos.size <= 12:
+        if obs_pos.size <= n_param:
             raise ValueError(
-                "More than 12 observations are required for an orbital fit"
+                f"More than {n_param} observations are required for an orbital fit"
             )
 
-        # Null hypothesis
-
-        self.singl_5param(plot_file=None, verbose=False)
-        chi2_5param = self.chi2
-
-        if not np.isfinite(chi2_5param):
-            raise RuntimeError(
-                "The five-parameter fit returned a non-finite chi-square"
+        # The five astrometric columns are shared by every trial orbit.
+        single_design = np.column_stack(
+            (
+                sin_scan_ang,
+                cos_scan_ang,
+                par_fac,
+                rel_yr * sin_scan_ang,
+                rel_yr * cos_scan_ang,
             )
+        )
+
+        if fit_jitter:
+            obs_err = self.data_table["centroid_pos_error_al"].to_numpy()
+            formal_var = obs_err**2
+            max_jitter = 10.0  # (mas)
+
+            def solve_with_jitter(design):
+                """
+                Fit a common along-scan jitter amplitude for a fixed design matrix.
+
+                For each trial jitter, refit the linear coefficients by weighted
+                least squares. Select the jitter that minimizes the full Gaussian
+                objective, including the variance normalization.
+
+                Return the objective, chi-square, jitter in mas, fitted positions
+                in mas, linear coefficients, and weighted design matrix.
+                """
+
+                def fit_at_jitter(jitter):
+                    """Fit the linear coefficients at a fixed jitter in mas."""
+
+                    # Add jitter in quadrature to the formal uncertainties
+
+                    jitter_var = jitter**2
+                    inv_sigma = 1.0 / np.sqrt(formal_var + jitter_var)
+
+                    # Divide each design row and observation by its
+                    # total uncertainty to solve the weighted problem
+                    # with ordinary least squares
+
+                    weighted_design = design * inv_sigma[:, None]
+                    weighted_obs = obs_pos * inv_sigma
+
+                    params = np.linalg.lstsq(
+                        weighted_design, weighted_obs, rcond=None
+                    )[0]
+
+                    model = design @ params
+                    chi2_fit = np.sum(((obs_pos - model) * inv_sigma) ** 2)
+
+                    # The log-variance term accounts for the cost
+                    # of increasing jitter. Subtracting the fixed
+                    # formal-error normalization makes this term
+                    # zero at zero jitter and preserves likelihood
+                    # differences.
+
+                    deviance = chi2_fit + np.log(formal_var + jitter_var).sum()
+                    return deviance, chi2_fit, jitter, model, params, weighted_design
+
+                # Optimize jitter using the scalar objective
+
+                def deviance_at_jitter(jitter):
+                    deviance, *_ = fit_at_jitter(jitter)
+                    return deviance
+
+                result = minimize_scalar(
+                    deviance_at_jitter,
+                    bounds=(0.0, max_jitter),
+                    method="bounded",
+                    options={"xatol": 1e-8},
+                )
+
+                if not result.success:
+                    raise RuntimeError("The grid jitter fit did not converge")
+
+                # Compare the interior solution with both exact bounds.
+                return min(
+                    (fit_at_jitter(0.0), fit_at_jitter(result.x), fit_at_jitter(max_jitter)),
+                    key=lambda fit: fit[0],
+                )
+
+            if map_type == "chi2_det":
+                # Fit jitter independently for the five-parameter single-star model
+                # so the detection map compares the optimized likelihoods of both models.
+                null_score = solve_with_jitter(single_design)[0]
+
+        else:
+            # With fixed uncertainties, the Gaussian normalization cancels in
+            # likelihood differences, so the reference score is ordinary chi-square.
+            self.singl_5param(plot_file=None, verbose=False)
+            null_score = self.chi2
 
         # Grid for the log10(P/days)
         logp_list = np.linspace(np.log10(5e1), np.log10(1e5), n_points)
@@ -1579,6 +1676,9 @@ class LeastSquares:
         map_grid = np.full((logp_list.size, ecc_list.size, tau_list.size), np.nan)
 
         global_ruwe = np.nan
+        global_uwe = np.nan
+        global_jitter = None
+        global_score = np.inf
         global_chi2 = np.inf
         global_chi2_red = None
         global_n_dof = None
@@ -1605,43 +1705,65 @@ class LeastSquares:
                     # eta_orb = x_orb (A cos(psi) + B sin(psi)) + y_orb (F cos(psi) + G sin(psi))
 
                     design = np.column_stack(
-                        [
-                            sin_scan_ang,  # delta eta / delta RA
-                            cos_scan_ang,  # delta eta / delta Dec
-                            par_fac,  # delta eta / delta parallax
-                            rel_yr * sin_scan_ang,  # delta eta / delta mu_ra
-                            rel_yr * cos_scan_ang,  # delta eta / delta mu_dec
+                        (
+                            single_design,
                             x_orb * cos_scan_ang,  # delta eta / delta A
                             x_orb * sin_scan_ang,  # delta eta / delta B
                             y_orb * cos_scan_ang,  # delta eta / delta F
                             y_orb * sin_scan_ang,  # delta eta / delta G
-                        ]
+                        )
                     )
 
-                    best_model, best_param, param_cov, ruwe = self.least_squares(
-                        design, obs_pos=obs_pos, verbose=False
-                    )
+                    if fit_jitter:
+                        (
+                            score,
+                            trial_chi2,
+                            jitter,
+                            best_model,
+                            best_param,
+                            weighted_design,
+                        ) = solve_with_jitter(design)
+                        # P, e and tau are fixed at each grid point.
+                        n_dof = obs_pos.size - design.shape[1] - 1
+                        chi2_red = trial_chi2 / n_dof
+                        chi2_formal = np.sum(((obs_pos - best_model) / obs_err) ** 2)
+                        uwe = np.sqrt(chi2_formal / (obs_pos.size - design.shape[1]))
+                        ruwe = uwe / u0_norm if u0_norm is not None else None
 
-                    uwe = np.sqrt(self.chi2_red)
+                    else:
+                        best_model, best_param, param_cov, ruwe = self.least_squares(
+                            design, obs_pos=obs_pos, verbose=False
+                        )
+                        score = trial_chi2 = self.chi2
+                        chi2_red = self.chi2_red
+                        n_dof = self.n_dof
+                        uwe = np.sqrt(chi2_red)
 
-                    # Select the best orbit using chi-square
-
-                    if self.chi2 < global_chi2:
+                    # With fitted jitter, the deviance includes the change
+                    # in Gaussian normalization as well as chi-square.
+                    if score < global_score:
                         if ruwe is not None:
                             global_ruwe = ruwe
                         else:
                             global_ruwe = np.nan
 
-                        global_chi2 = self.chi2
-                        global_chi2_red = self.chi2_red
-                        global_n_dof = self.n_dof
+                        global_uwe = uwe
+                        global_score = score
+                        global_chi2 = trial_chi2
+                        global_chi2_red = chi2_red
+                        global_n_dof = n_dof
                         global_model = best_model.copy()
                         global_param = np.hstack(
                             [best_param, period, ecc_item, tau_item]
                         )
 
-                        # Conditional covariance at fixed P, e, and tau
-                        global_cov = param_cov.copy()
+                        # Conditional covariance at fixed P, e, tau and jitter.
+                        if fit_jitter:
+                            global_jitter = jitter
+                            design_inverse = np.linalg.pinv(weighted_design)
+                            global_cov = design_inverse @ design_inverse.T
+                        else:
+                            global_cov = param_cov.copy()
 
                     if map_type == "ruwe":
                         if ruwe is not None:
@@ -1651,8 +1773,8 @@ class LeastSquares:
                         map_grid[logp_idx, ecc_idx, tau_idx] = uwe
 
                     else:
-                        # The chi-square difference is calculated afterwards
-                        map_grid[logp_idx, ecc_idx, tau_idx] = self.chi2
+                        # Form the likelihood-ratio difference after the search.
+                        map_grid[logp_idx, ecc_idx, tau_idx] = score
 
                 if verbose:
                     pbar.update(1)
@@ -1690,7 +1812,7 @@ class LeastSquares:
             1.0 / 3.0
         )
 
-        bic = global_chi2 + global_param.size * np.log(obs_pos.size)
+        bic = global_score + n_param * np.log(obs_pos.size)
 
         # Print best-fit parameters
 
@@ -1698,7 +1820,9 @@ class LeastSquares:
             print(f"\nBest-fit chi-square = {global_chi2:.3f}")
             print(f"Best-fit reduced chi-square = {global_chi2_red:.3f}")
             print(f"Best-fit BIC = {bic:.3f}")
-            print(f"Best-fit UWE = {np.sqrt(global_chi2_red):.3f}")
+            print(f"Best-fit UWE = {global_uwe:.3f}")
+            if fit_jitter:
+                print(f"Best-fit jitter (mas) = {global_jitter:.3f}")
 
             if np.isfinite(global_ruwe):
                 print(f"Best-fit RUWE = {global_ruwe:.3f}")
@@ -1766,6 +1890,11 @@ class LeastSquares:
         self.chi2_red = global_chi2_red
         self.bic = bic
         self.n_dof = global_n_dof
+        self.jitter = global_jitter
+        self.jitter_sigma = None
+        self.ruwe_effective = (
+            np.sqrt(global_chi2_red) / u0_norm if u0_norm is not None else None
+        )
 
         # Do not retain the covariance from the five-parameter fit
         # The full orbital covariance is not available from the grid
@@ -1777,14 +1906,12 @@ class LeastSquares:
         fig = None
 
         if map_type == "chi2_det":
-            # Detection significance:
-            # delta chi2 = chi2_single - chi2_orbit
-            map_grid = chi2_5param - map_grid
+            # Compare the best single-star and trial orbit likelihoods.
+            map_grid = null_score - map_grid
 
         elif map_type == "chi2_param":
-            # Parameter confidence:
-            # delta chi2 = chi2_orbit - chi2_min
-            map_grid -= global_chi2
+            # Compare each trial orbit with the overall best likelihood.
+            map_grid -= global_score
 
         if plot_file is not None:
             # Check the grid contains finite values
@@ -1855,7 +1982,9 @@ class LeastSquares:
 
             elif map_type == "chi2_det":
                 cb.ax.set_ylabel(
-                    r"$\chi^2_\mathrm{single} - \chi^2_\mathrm{orbit}$",
+                    r"$2\ln(\mathcal{L}_\mathrm{orbit}/\mathcal{L}_\mathrm{single})$"
+                    if fit_jitter
+                    else r"$\chi^2_\mathrm{single} - \chi^2_\mathrm{orbit}$",
                     rotation=270,
                     labelpad=22,
                     fontsize=13.0,
@@ -1863,7 +1992,9 @@ class LeastSquares:
 
             elif map_type == "chi2_param":
                 cb.ax.set_ylabel(
-                    r"$\chi^2 - \chi^2_\mathrm{min}$",
+                    r"$2\ln(\mathcal{L}_\mathrm{max}/\mathcal{L})$"
+                    if fit_jitter
+                    else r"$\chi^2 - \chi^2_\mathrm{min}$",
                     rotation=270,
                     labelpad=22,
                     fontsize=13.0,
@@ -1910,14 +2041,14 @@ class LeastSquares:
     @beartype
     def orbit_fit(
         self,
-        inc_jitter: bool = False,
+        fit_jitter: bool = False,
         plot_file: typing.Optional[str] = None,
         verbose: bool = True,
     ) -> typing.Optional[Figure]:
         """
         Fit a Keplerian astrometric orbit using maximum likelihood and
         (optionally) an additive jitter term, and create a diagnostic
-        plot of the fit residuals.
+        plot of the along-scan residuals versus time and scan angle.
 
         This method refines the initial 12-parameter Keplerian orbit
         solution from ``orbit_grid`` by minimizing the full Gaussian
@@ -1934,10 +2065,11 @@ class LeastSquares:
 
         Parameters
         ----------
-        inc_jitter : bool
+        fit_jitter : bool
             If ``True``, include an additional jitter term in the
             likelihood and fit for its amplitude. The jitter is
-            added in quadrature to the formal astrometric uncertainties.
+            added in quadrature to the formal astrometric
+            uncertainties (default: False).
         plot_file : str or None
             File name for saving the diagnostic plot of the best-fit orbit
             and residuals. If ``None``, no plot is generated or saved.
@@ -1967,15 +2099,12 @@ class LeastSquares:
         sin_scan_ang = self.data_table["sin_scan_ang"].to_numpy()
         cos_scan_ang = self.data_table["cos_scan_ang"].to_numpy()
 
-        if obs_pos.size <= 12 + int(inc_jitter):
+        if obs_pos.size <= 12 + int(fit_jitter):
             raise ValueError("Insufficient observations for the orbital fit")
-
-        if not np.all(np.isfinite(obs_err) & (obs_err > 0.0)):
-            raise ValueError("Astrometric uncertainties must be finite and positive")
 
         # Initial parameter values
 
-        if inc_jitter:
+        if fit_jitter:
             # Add the initial jitter amplitude of 0.1 mas
             fit_param = np.append(self.best_param, 0.1)
 
@@ -2020,7 +2149,7 @@ class LeastSquares:
 
         # Include jitter in the bounds list
 
-        if inc_jitter:
+        if fit_jitter:
             lower = np.append(lower, 0.0)  # (mas)
             upper = np.append(upper, 10.0)  # (mas)
 
@@ -2062,7 +2191,7 @@ class LeastSquares:
                 Residuals normalized by the data uncertainties.
             """
 
-            if inc_jitter:
+            if fit_jitter:
                 var = obs_err**2 + params[-1] ** 2  # (mas^2)
                 param_list = params[:-1]
 
@@ -2129,7 +2258,7 @@ class LeastSquares:
             self.param_cov = np.linalg.pinv(result.jac.T @ result.jac)
             param_sig = np.sqrt(np.diag(self.param_cov))
 
-            if inc_jitter:
+            if fit_jitter:
                 fit_param = self.best_param[:-1]
                 fit_var = obs_err**2 + self.best_param[-1] ** 2
 
@@ -2150,9 +2279,18 @@ class LeastSquares:
             self.n_dof = fit_residuals.size - self.best_param.size
             self.chi2_red = self.chi2 / self.n_dof
 
-            # Include the change in Gaussian normalization when fitting jitter.
+            # Calculate Bayesian information criterion (BIC)
+
             self.bic = self.chi2 + self.best_param.size * np.log(fit_residuals.size)
-            if inc_jitter:
+
+            # Include the change in Gaussian normalization when fitting jitter
+
+            if fit_jitter:
+                # The Gaussian -2 log likelihood contains both
+                # chi-square and a log-variance term. Subtract the
+                # formal-error normalization so the correction is zero
+                # at zero jitter and the BICs share a common reference.
+
                 self.bic += np.log(fit_var / obs_err**2).sum()
 
             # Calculate companion mass (Msun)
@@ -2171,20 +2309,31 @@ class LeastSquares:
                 (self.best_param[5] / 365.25) ** 2 * (self.primary_mass[0] + mass_2)
             ) ** (1.0 / 3.0)
 
-            # UWE and RUWE are diagnostics, not fit parameters
-            # The RUWE normalization may be unavailable for Gaia DR4
+            # Use the formal uncertainties and the 12 parameters for a
+            # consistent comparison between orbit fits with and without jitter
 
-            uwe = np.sqrt(self.chi2_red)
+            chi2_formal = np.sum((fit_residuals / obs_err) ** 2)
+            uwe = np.sqrt(chi2_formal / (fit_residuals.size - fit_param.size))
+
+            # Use the variance adopted by the fit. When jitter is fitted,
+            # chi2_red includes its contribution to the variance and parameter count
+
+            uwe_effective = np.sqrt(self.chi2_red)
+
+            # RUWE normalization. Simulated data use unit normalization.
             u0_norm = self.epoch_astrometry.u0_norm
 
             if self.epoch_astrometry.sim_data:
                 self.ruwe = uwe
+                self.ruwe_effective = uwe_effective
 
-            elif u0_norm is not None:
+            elif u0_norm is not None and np.isfinite(u0_norm) and u0_norm > 0.0:
                 self.ruwe = uwe / u0_norm
+                self.ruwe_effective = uwe_effective / u0_norm
 
             else:
                 self.ruwe = None
+                self.ruwe_effective = None
 
             if verbose:
                 print(f"Chi^2: {self.chi2:.3f}")
@@ -2194,6 +2343,7 @@ class LeastSquares:
 
                 if self.ruwe is not None:
                     print(f"RUWE: {self.ruwe:.3f}")
+                    print(f"Effective RUWE: {self.ruwe_effective:.3f}")
                 else:
                     print("RUWE: unavailable")
 
@@ -2273,7 +2423,7 @@ class LeastSquares:
                     f"+/- {np.degrees(param_sig[11]):.3f}"
                 )
 
-                if inc_jitter:
+                if fit_jitter:
                     print(
                         "   - Jitter (mas) = "
                         f"{self.best_param[12]:.3f} "
@@ -2288,7 +2438,7 @@ class LeastSquares:
                 print(f"   - Mass function (Msun) = {f_mass:.3e}")
                 print(f"   - Companion mass (Msun) = {mass_2:.3e}")
 
-            if inc_jitter:
+            if fit_jitter:
                 # Store the jitter separately
                 self.jitter = self.best_param[-1]
                 self.jitter_sigma = param_sig[-1]
@@ -2296,6 +2446,10 @@ class LeastSquares:
                 # Remove the jitter parameter
                 self.best_param = self.best_param[:-1]
                 self.param_cov = self.param_cov[:-1, :-1]
+
+            else:
+                self.jitter = None
+                self.jitter_sigma = None
 
             fig = None
 
@@ -2347,11 +2501,11 @@ class LeastSquares:
                     cos_scan_ang * residuals,
                 )
 
-                # Create plot with residuals
+                # Use the same uncertainties as the likelihood in both residual panels.
+                plot_err = np.sqrt(fit_var)
 
-                fig, axs = plt.subplots(
-                    1, 3, figsize=(18, 4), gridspec_kw={"wspace": 0.25}
-                )
+                fig, axs = plt.subplots(2, 2, figsize=(12, 8), layout="constrained")
+                axs = axs.ravel()
 
                 # axs[0].set_aspect("equal", adjustable="box")
                 # axs[1].set_aspect("equal", adjustable="box")
@@ -2444,10 +2598,10 @@ class LeastSquares:
                         color = "tab:purple"
                         zorder = 2
 
-                    x1 = delta_ra_orbit[i] + sin_scan_ang[i] * (res_item + obs_err[i])
-                    x2 = delta_ra_orbit[i] + sin_scan_ang[i] * (res_item - obs_err[i])
-                    y1 = delta_dec_orbit[i] + cos_scan_ang[i] * (res_item + obs_err[i])
-                    y2 = delta_dec_orbit[i] + cos_scan_ang[i] * (res_item - obs_err[i])
+                    x1 = delta_ra_orbit[i] + sin_scan_ang[i] * (res_item + plot_err[i])
+                    x2 = delta_ra_orbit[i] + sin_scan_ang[i] * (res_item - plot_err[i])
+                    y1 = delta_dec_orbit[i] + cos_scan_ang[i] * (res_item + plot_err[i])
+                    y2 = delta_dec_orbit[i] + cos_scan_ang[i] * (res_item - plot_err[i])
 
                     axs[1].plot(
                         [x1, x2],
@@ -2622,10 +2776,12 @@ class LeastSquares:
                 axs[1].invert_xaxis()
                 axs[1].legend(loc="upper left", frameon=False, fontsize=8)
 
+                axs[2].axhline(0.0, color="silver", lw=0.8, ls='--', zorder=1)
+
                 axs[2].errorbar(
                     obs_time[0],
                     residuals[0],
-                    yerr=obs_err[0],
+                    yerr=plot_err[0],
                     ls="none",
                     marker="s",
                     ms=5.0,
@@ -2640,7 +2796,7 @@ class LeastSquares:
                 axs[2].errorbar(
                     obs_time[1:-1],
                     residuals[1:-1],
-                    yerr=obs_err[1:-1],
+                    yerr=plot_err[1:-1],
                     ls="none",
                     marker="s",
                     ms=5.0,
@@ -2655,7 +2811,7 @@ class LeastSquares:
                 axs[2].errorbar(
                     obs_time[-1],
                     residuals[-1],
-                    yerr=obs_err[-1],
+                    yerr=plot_err[-1],
                     ls="none",
                     marker="s",
                     ms=5.0,
@@ -2687,7 +2843,83 @@ class LeastSquares:
                     fontsize=12,
                 )
 
-                plt.savefig(plot_file)
+                if fit_jitter:
+                    if self.ruwe_effective is not None:
+                        fit_label = f"Effective RUWE = {self.ruwe_effective:.3f}"
+                    else:
+                        fit_label = f"Effective UWE = {uwe_effective:.3f}"
+
+                    axs[2].text(
+                        0.04,
+                        0.08,
+                        fit_label,
+                        ha="left",
+                        va="center",
+                        transform=axs[2].transAxes,
+                        fontsize=12,
+                    )
+
+                # Keep the full 360-degree scan direction for signed residuals.
+
+                scan_angle_deg = (
+                    np.degrees(np.arctan2(sin_scan_ang, cos_scan_ang)) % 360.0
+                )
+
+                axs[3].axhline(0.0, color="silver", lw=0.8, ls='--', zorder=1)
+
+                axs[3].errorbar(
+                    scan_angle_deg[0],
+                    residuals[0],
+                    yerr=plot_err[0],
+                    ls="none",
+                    marker="s",
+                    ms=5.0,
+                    mew=1.2,
+                    elinewidth=1.2,
+                    color="tab:green",
+                    ecolor="black",
+                    mec="black",
+                    zorder=3,
+                )
+
+                axs[3].errorbar(
+                    scan_angle_deg[1:-1],
+                    residuals[1:-1],
+                    yerr=plot_err[1:-1],
+                    ls="none",
+                    marker="s",
+                    ms=5.0,
+                    mew=1.2,
+                    elinewidth=1.2,
+                    color="tab:purple",
+                    ecolor="black",
+                    mec="black",
+                    zorder=2,
+                )
+
+                axs[3].errorbar(
+                    scan_angle_deg[-1],
+                    residuals[-1],
+                    yerr=plot_err[-1],
+                    ls="none",
+                    marker="s",
+                    ms=5.0,
+                    mew=1.2,
+                    elinewidth=1.2,
+                    color="tab:red",
+                    ecolor="black",
+                    mec="black",
+                    zorder=3,
+                )
+
+                axs[3].set(
+                    xlim=(0.0, 360.0),
+                    xticks=np.arange(0.0, 361.0, 60.0),
+                    xlabel="Scan angle (deg)",
+                    ylabel=r"Residuals (mas)",
+                )
+
+                fig.savefig(plot_file)
 
         else:
             fig = None

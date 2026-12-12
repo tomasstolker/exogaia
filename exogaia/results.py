@@ -117,7 +117,9 @@ class SamplingResults:
             print(f"Gaia release: {self.epoch_astrometry.gaia_release}")
             print(f"Source ID: {self.epoch_astrometry.source_id}")
 
-        print(f"Primary mass: {self.epoch_astrometry.primary_mass[0]} +/- {self.epoch_astrometry.primary_mass[1]}")
+        print(
+            f"Primary mass: {self.epoch_astrometry.primary_mass[0]} +/- {self.epoch_astrometry.primary_mass[1]}"
+        )
         print(f"\nNumber of parameters: {self.n_params}")
         print(f"Samples shape: {self.samples.shape}")
 

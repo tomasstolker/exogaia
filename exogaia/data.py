@@ -1116,7 +1116,10 @@ class GaiaAstrometry(EpochAstrometry):
         if isinstance(source_id, str):
             source_id = int(source_id)
 
-        ref_epoch = 2016.0 if gaia_release == "DR3" else 2017.5
+        if gaia_release == "DR3":
+            ref_epoch = 2016.0
+        else:
+            ref_epoch = 2017.5
 
         if self.verbose:
             print(f"Gaia release: {gaia_release}")
@@ -1214,7 +1217,10 @@ class GaiaAstrometry(EpochAstrometry):
             row = gaia_results[0]
             gaia_result = {column: row[column] for column in gaia_results.colnames}
 
-        ref_epoch = 2016.0 if gaia_release == "DR3" else 2017.5
+        if gaia_release == "DR3":
+            ref_epoch = 2016.0
+        else:
+            ref_epoch = 2017.5
 
         if self.verbose:
             if from_parquet:
