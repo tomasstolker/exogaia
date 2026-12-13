@@ -1081,7 +1081,7 @@ class GaiaAstrometry(EpochAstrometry):
         self,
         source_id: typing.Optional[typing.Union[int, np.int64, str]] = None,
         gaia_release: str = "DR4",
-        check_dr3_dr4: bool = True,
+        match_dr3_dr4: bool = False,
     ) -> typing.Dict[str, Real]:
         """
         Retrieve stellar parameters and astrometric diagnostics
@@ -1132,7 +1132,7 @@ class GaiaAstrometry(EpochAstrometry):
             print(f"Source ID: {source_id}")
             print(f"Reference epoch: J{ref_epoch:.1f}")
 
-        if check_dr3_dr4:
+        if match_dr3_dr4:
             source_check = check_dr3_dr4_match(
                 source_id, gaia_release, verbose=self.verbose, login_esa=self.login_esa
             )
@@ -1520,7 +1520,7 @@ class GaiaAstrometry(EpochAstrometry):
 
         source_id = int(source_id)
 
-        model_param = self.query_source(source_id, gaia_release="DR4")
+        model_param = self.query_source(source_id, gaia_release="DR4", match_dr3_dr4=False)
 
         if self.verbose:
             print_section("Retrieving epoch astrometry")
