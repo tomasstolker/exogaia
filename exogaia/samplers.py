@@ -24,13 +24,130 @@ from exogaia.data import EpochAstrometry, GaiaAstrometry, HipparcosAstrometry
 from exogaia.leastsq import LeastSquares
 from exogaia.models import HipparcosGaiaPMAnomaly, KeplerModel
 from exogaia.priors import (
-    # BetaPrior,
     LogUniformPrior,
     NormalPrior,
     SinPrior,
     UniformPrior,
 )
 from exogaia.utils import param_list_to_dict, print_section
+
+
+def _setup_hgca(
+    epoch_astrometry,
+    hipparcos_astrometry,
+):
+    if hipparcos_astrometry.data_table is None:
+        raise ValueError("Retrieve the Hipparcos epoch data first.")
+
+    observed, covariance = HipparcosGaiaPMAnomaly.anomaly_observation(
+        hipparcos_astrometry
+    )
+
+    if epoch_astrometry.gaia_release == "DR3":
+        hgca_gaia_astrometry = epoch_astrometry
+
+    elif epoch_astrometry.gaia_release == "DR4":
+        if epoch_astrometry.data_table is None:
+            raise ValueError(
+                "The data_table of GaiaAstrometry is empty. Make "
+                "sure to first retrieve the Gaia DR4 epoch data."
+            )
+
+        hgca_gaia_astrometry = GaiaAstrometry(
+            primary_mass=epoch_astrometry.primary_mass,
+            gaia_release="DR3",
+            verbose=False,
+        )
+
+        hgca_gaia_astrometry.sim_data = epoch_astrometry.sim_data
+        table = epoch_astrometry.data_table
+        times = table["obs_time_tcb"]
+
+        if not np.all(np.isfinite(times)):
+            raise ValueError("Gaia observation times must be finite.")
+
+        window = (times >= hgca_gaia_astrometry.time_start.tcb.jyear) & (
+            times <= hgca_gaia_astrometry.time_end.tcb.jyear
+        )
+
+        hgca_gaia_astrometry.data_table = table.loc[window].copy()
+
+        relative_time = (
+            hgca_gaia_astrometry.data_table["obs_time_tcb"]
+            - hgca_gaia_astrometry.ref_epoch.tcb.jyear
+        )
+
+        hgca_gaia_astrometry.data_table["relative_time_year"] = relative_time
+
+        hgca_gaia_astrometry.data_table["relative_time_day"] = (
+            relative_time * u.year.to(u.day)
+        )
+
+    else:
+        raise ValueError("HGCA fitting requires Gaia DR3 or DR4 epoch astrometry")
+
+    gaia_ids = [
+        gaia.source_id
+        for gaia in (epoch_astrometry, hgca_gaia_astrometry)
+        if gaia.gaia_release == "DR3" and gaia.source_id is not None
+    ]
+
+    if len(set(gaia_ids)) > 1:
+        raise ValueError("The Gaia and HGCA source IDs do not match")
+
+    if (
+        hipparcos_astrometry.gaia_dr3_id is not None
+        and gaia_ids
+        and any(source_id != hipparcos_astrometry.gaia_dr3_id for source_id in gaia_ids)
+    ):
+        raise ValueError("The Gaia and HGCA source IDs do not match.")
+
+    model = HipparcosGaiaPMAnomaly(
+        hgca_gaia_astrometry,
+        hipparcos_astrometry,
+        verbose=False,
+        orbit_ref_epoch=epoch_astrometry.ref_epoch.tcb.jyear,
+    )
+
+    if not np.all(np.isfinite(model.hgca_baseline)) or np.any(
+        model.hgca_baseline <= 0.0
+    ):
+        raise ValueError("HGCA central epochs must have a finite positive baseline")
+
+    covariance = np.asarray(covariance)
+    if not np.all(np.isfinite(covariance)):
+        raise ValueError("HGCA covariance must contain finite values.")
+    try:
+        cholesky = np.linalg.cholesky(covariance)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("HGCA covariance must be positive definite.") from exc
+    log_norm = 4.0 * np.log(2.0 * np.pi) + 2.0 * np.log(np.diag(cholesky)).sum()
+
+    try:
+        hip_projection = model.mission_projection(
+            hipparcos_astrometry, model.hgca_epoch_hip
+        )
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(
+            "Hipparcos epoch scans cannot support a five-parameter fit."
+        ) from exc
+    try:
+        gaia_projection = model.mission_projection(
+            hgca_gaia_astrometry, model.hgca_epoch_gaia
+        )
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(
+            "Gaia DR3-window scans cannot support a five-parameter fit."
+        ) from exc
+
+    return (
+        hgca_gaia_astrometry,
+        model,
+        observed,
+        cholesky,
+        log_norm,
+        (hip_projection, gaia_projection),
+    )
 
 
 class NestedSampler:
@@ -42,10 +159,9 @@ class NestedSampler:
     def __init__(
         self,
         epoch_astrometry: EpochAstrometry,
+        hipparcos_astrometry: typing.Optional[HipparcosAstrometry] = None,
         least_squares: typing.Optional[LeastSquares] = None,
         restrict_node: bool = False,
-        hipparcos_astrometry: typing.Optional[HipparcosAstrometry] = None,
-        hgca_gaia_astrometry: typing.Optional[GaiaAstrometry] = None,
         fit_jitter: bool = False,
         fit_acceleration: bool = False,
         fit_jerk: bool = False,
@@ -75,27 +191,20 @@ class NestedSampler:
             to the Gaia epoch likelihood. Their shared long-baseline
             covariance is included, but cross-covariance with the Gaia
             epoch data is neglected.
-        hgca_gaia_astrometry : GaiaAstrometry, None
-            Gaia DR3 epoch/scan data for predicting the HGCA anomalies.
-            Defaults to ``epoch_astrometry`` for DR3, or to its scans
-            cropped to the DR3 window for DR4. Required for other releases.
-            Cropped DR4 data approximate the scans used by HGCA; processing
-            and filtering may differ. All datasets must refer to the same
-            source.
         fit_jitter : bool
             Fit additive along-scan jitter in mas (default: False).
             The jitter applies to each row of the epoch data table.
         fit_acceleration : bool
             Fit an additional acceleration due to an outer companion
             (default: False). The default priors in RA and DEC are
-            uniform on [-10, 10] mas/y^2. Combining with
-            ``hgca_gaia_astrometry`` is not yet supported.
+            uniform on [-10, 10] mas/y^2. Combining with HGCA data
+            is not yet supported.
         fit_jerk : bool
             Fit an additional acceleration and jerk due to an outer
             companion (default: False). The default priors in RA and DEC
             are uniform on [-10, 10] mas/y^2 for the acceleration and
             uniform on [-10, 10] mas/y^3 for the jerk. Combining with
-            ``hgca_gaia_astrometry`` is not yet supported.
+            HGCA data is not yet supported.
         wrap_params : bool
             Treat the tau, aop, and pan prior bounds as periodic. This can
             improve posterior sampling when a mode straddles the boundary,
@@ -118,121 +227,34 @@ class NestedSampler:
         self.least_squares = least_squares
         self.restrict_node = restrict_node
         self.wrap_params = wrap_params
+        self.fit_jitter = fit_jitter
 
         if self.data_table is None:
             raise ValueError("Retrieve epoch astrometry before fitting")
 
         self.hipparcos_astrometry = hipparcos_astrometry
-        self.hgca_gaia_astrometry = hgca_gaia_astrometry
+        self.hgca_gaia_astrometry = None
         self.hgca_model = None
         self.hgca_observed = None
         self.hgca_cholesky = None
         self.hgca_log_norm = None
         self.hgca_projections = None
 
-        if hipparcos_astrometry is None and hgca_gaia_astrometry is not None:
-            raise ValueError("HGCA Gaia data require Hipparcos astrometry.")
-
         if (fit_acceleration or fit_jerk) and hipparcos_astrometry is not None:
             raise ValueError("Acceleration and jerk are supported for epoch-only fits.")
 
         if hipparcos_astrometry is not None:
-            if not isinstance(epoch_astrometry, GaiaAstrometry):
-                raise ValueError(
-                    "The HGCA anomaly likelihood requires Gaia epoch data."
-                )
-            if hipparcos_astrometry.data_table is None:
-                raise ValueError("Retrieve the Hipparcos epoch data first.")
-
-            self.hgca_observed, cov = HipparcosGaiaPMAnomaly.anomaly_observation(
-                hipparcos_astrometry
-            )
-
-            if hgca_gaia_astrometry is None:
-                if epoch_astrometry.gaia_release == "DR3":
-                    hgca_gaia_astrometry = epoch_astrometry
-                elif epoch_astrometry.gaia_release == "DR4":
-                    if epoch_astrometry.data_table is None:
-                        raise ValueError("Retrieve the Gaia DR4 epoch data first.")
-                    hgca_gaia_astrometry = GaiaAstrometry(
-                        primary_mass=epoch_astrometry.primary_mass,
-                        gaia_release="DR3",
-                        verbose=False,
-                    )
-                    hgca_gaia_astrometry.sim_data = epoch_astrometry.sim_data
-                    table = epoch_astrometry.data_table
-                    times = table["obs_time_tcb"]
-                    if not np.all(np.isfinite(times)):
-                        raise ValueError("Gaia observation times must be finite.")
-                    window = (times >= hgca_gaia_astrometry.time_start.tcb.jyear) & (
-                        times <= hgca_gaia_astrometry.time_end.tcb.jyear
-                    )
-                    hgca_gaia_astrometry.data_table = table.loc[window].copy()
-                    if len(hgca_gaia_astrometry.data_table) < 5:
-                        raise ValueError(
-                            "At least five DR3-window Gaia scans are required; "
-                            "provide suitable scan data as hgca_gaia_astrometry."
-                        )
-                    relative_time = (
-                        hgca_gaia_astrometry.data_table["obs_time_tcb"]
-                        - hgca_gaia_astrometry.ref_epoch.tcb.jyear
-                    )
-                    hgca_gaia_astrometry.data_table["relative_time_year"] = (
-                        relative_time
-                    )
-                    hgca_gaia_astrometry.data_table["relative_time_day"] = (
-                        relative_time * u.year.to(u.day)
-                    )
-                else:
-                    raise ValueError(
-                        "Provide Gaia DR3 scan data as hgca_gaia_astrometry "
-                        "when fitting a release other than DR3 or DR4."
-                    )
-            if hgca_gaia_astrometry.gaia_release != "DR3":
-                raise ValueError("HGCA Gaia scan data must use the DR3 window.")
-            if hgca_gaia_astrometry.data_table is None:
-                raise ValueError("Retrieve the Gaia DR3 scan data for HGCA first.")
-            for gaia in (epoch_astrometry, hgca_gaia_astrometry):
-                if (
-                    gaia.gaia_release == "DR3"
-                    and gaia.source_id is not None
-                    and hipparcos_astrometry.gaia_dr3_id is not None
-                    and gaia.source_id != hipparcos_astrometry.gaia_dr3_id
-                ):
-                    raise ValueError("Gaia and HGCA source IDs do not match.")
-
-            self.hgca_gaia_astrometry = hgca_gaia_astrometry
-            self.hgca_model = HipparcosGaiaPMAnomaly(
-                hgca_gaia_astrometry,
+            (
+                self.hgca_gaia_astrometry,
+                self.hgca_model,
+                self.hgca_observed,
+                self.hgca_cholesky,
+                self.hgca_log_norm,
+                self.hgca_projections,
+            ) = _setup_hgca(
+                epoch_astrometry,
                 hipparcos_astrometry,
-                verbose=False,
-                orbit_ref_epoch=epoch_astrometry.ref_epoch.tcb.jyear,
             )
-            if not np.all(np.isfinite(self.hgca_model.hgca_baseline)) or np.any(
-                self.hgca_model.hgca_baseline <= 0.0
-            ):
-                raise ValueError(
-                    "HGCA central epochs must have a finite positive baseline."
-                )
-            self.hgca_cholesky = np.linalg.cholesky(cov)
-            self.hgca_log_norm = (
-                4.0 * np.log(2.0 * np.pi)
-                + 2.0 * np.log(np.diag(self.hgca_cholesky)).sum()
-            )
-            hip_projection = self.hgca_model.mission_projection(
-                hipparcos_astrometry, self.hgca_model.hgca_epoch_hip
-            )
-            try:
-                gaia_projection = self.hgca_model.mission_projection(
-                    hgca_gaia_astrometry, self.hgca_model.hgca_epoch_gaia
-                )
-            except np.linalg.LinAlgError as exc:
-                raise ValueError(
-                    "Gaia DR3-window scans cannot support a five-parameter fit; "
-                    "check scan geometry or provide suitable "
-                    "hgca_gaia_astrometry."
-                ) from exc
-            self.hgca_projections = (hip_projection, gaia_projection)
 
         self.output_folder = None
         self.ln_z = None
@@ -241,7 +263,7 @@ class NestedSampler:
         self.priors = {}
         self.set_priors()
 
-        if fit_jitter:
+        if self.fit_jitter:
             self.priors["jitter"] = NormalPrior(0.0, 0.04, truncate_zero=True)
 
         self.kepler_model = KeplerModel(
@@ -264,7 +286,7 @@ class NestedSampler:
             "pan": 11,
         }
 
-        if fit_jitter:
+        if self.fit_jitter:
             self.param_indices["jitter"] = len(self.param_indices)
 
         self.trend_basis = None
@@ -360,7 +382,6 @@ class NestedSampler:
 
         self.priors["per"] = LogUniformPrior(1e1, 1e4)
         self.priors["ecc"] = UniformPrior(0.0, 1.0)
-        # self.priors["ecc"] = BetaPrior(1.0, 2.0)
         self.priors["tau"] = UniformPrior(0.0, 1.0)
         self.priors["sma"] = LogUniformPrior(1e-3, 100.0)
         self.priors["inc"] = SinPrior()
@@ -495,18 +516,13 @@ class NestedSampler:
             accel_idx = self.param_indices.get("accel_ra")
             delta_eta = delta_eta + self.trend_basis @ params[accel_idx:]
 
-        if not np.all(np.isfinite(delta_eta)):
-            warnings.warn("Non-finite along-scan model prediction")
-            return -np.inf
-
         res = self.data_table["centroid_pos_al"] - delta_eta
         var = self.data_table["centroid_pos_error_al"] ** 2
 
         # Add the jitter variance to each measurement variance
 
-        jitter_idx = self.param_indices.get("jitter")
-
-        if jitter_idx is not None:
+        if self.fit_jitter:
+            jitter_idx = self.param_indices.get("jitter")
             var = var + params[jitter_idx] ** 2
 
         # Keep the Gaussian normalization because the
@@ -524,16 +540,21 @@ class NestedSampler:
 
             residual = self.hgca_observed - anomaly
 
-            if not np.all(np.isfinite(residual)):
-                warnings.warn("Non-finite HGCA anomaly residual.")
-                return -np.inf
+            # The Hipparcos and Gaia proper-motion anomalies both subtract
+            # the same long-baseline proper motion. An uncertainty in that
+            # shared measurement shifts both anomalies together. The joint
+            # covariance C includes this correlation.
 
-            # The two HGCA anomalies share the same long-baseline proper
-            # motion, so their errors are correlated. Solve L @ w = residual,
-            # where L is the lower Cholesky factor of the joint covariance.
-            # Then w @ w is the chi-square accounting for those correlations.
+            # The stored lower-triangular Cholesky factor L satisfies C = L @ L.T.
+            # Solving L @ whitened = residual gives residuals with unit variance
+            # and zero covariance under the model. Their sum of squares is
+            # the correlated chi-square, residual.T @ C^{-1} @ residual.
 
             whitened = solve_triangular(self.hgca_cholesky, residual, lower=True)
+
+            # Add the joint Gaussian log-likelihood. The stored normalization
+            # is log(det(C)) + n * log(2*pi), where n is the residual length.
+
             log_like -= 0.5 * (whitened @ whitened + self.hgca_log_norm)
 
         return log_like
@@ -1173,7 +1194,6 @@ class MCMCSampler:
         fit_jitter : bool
             Fit additive along-scan jitter in mas (default: False).
             The jitter applies to each row of the epoch data table.
-
         Returns
         -------
         NoneType
@@ -1187,13 +1207,14 @@ class MCMCSampler:
         self.primary_mass = epoch_astrometry.primary_mass
         self.least_squares = least_squares
         self.restrict_node = restrict_node
+        self.fit_jitter = fit_jitter
 
         self.output_folder = None
 
         self.priors = {}
         self.set_priors()
 
-        if fit_jitter:
+        if self.fit_jitter:
             self.priors["jitter"] = NormalPrior(0.0, 0.1, truncate_zero=True)
 
         self.kepler_model = KeplerModel(
@@ -1216,7 +1237,7 @@ class MCMCSampler:
             "pan": 11,
         }
 
-        if fit_jitter:
+        if self.fit_jitter:
             self.param_indices["jitter"] = len(self.param_indices)
 
         # Number of model parameters
@@ -1266,7 +1287,6 @@ class MCMCSampler:
 
         self.priors["per"] = LogUniformPrior(1e1, 5e3)
         self.priors["ecc"] = UniformPrior(0.0, 1.0)
-        # self.priors["ecc"] = BetaPrior(1.0, 2.0)
         self.priors["tau"] = UniformPrior(0.0, 1.0)
         self.priors["sma"] = LogUniformPrior(1e-3, 100.0)
         self.priors["inc"] = SinPrior()
@@ -1450,8 +1470,8 @@ class MCMCSampler:
         res = self.data_table["centroid_pos_al"] - delta_eta
         var = self.data_table["centroid_pos_error_al"] ** 2
 
-        jitter_idx = self.param_indices.get("jitter")
-        if jitter_idx is not None:
+        if self.fit_jitter:
+            jitter_idx = self.param_indices.get("jitter")
             var = var + params[jitter_idx] ** 2
 
         return -0.5 * np.sum(res**2 / var + np.log(2.0 * np.pi * var))

@@ -153,7 +153,6 @@ def test_nested_sampler_hgca_anomalies(
     sampler_joint = NestedSampler(
         gaia,
         hipparcos_astrometry=hip,
-        hgca_gaia_astrometry=gaia_dr3 if release == "DR4" else None,
     )
     model_param = {**ORBIT_PARAMETERS, "per": period, "ecc": ecc, "tau": tau}
     params = np.asarray(param_dict_to_list(model_param))
@@ -196,7 +195,7 @@ def test_nested_sampler_hgca_both_anomalies(
     params = np.asarray(param_dict_to_list(ORBIT_PARAMETERS))
     sampler_gaia = NestedSampler(gaia)
     sampler_joint = NestedSampler(
-        gaia, hipparcos_astrometry=hip, hgca_gaia_astrometry=gaia_dr3
+        gaia, hipparcos_astrometry=hip
     )
     anomaly = sampler_joint.hgca_model.projected_anomaly(
         ORBIT_PARAMETERS, sampler_joint.hgca_projections
@@ -222,7 +221,7 @@ def test_nested_sampler_hgca_both_anomalies(
 
     getattr(hip, pm_field)[:] += [0.5, -0.3]
     changed = NestedSampler(
-        gaia, hipparcos_astrometry=hip, hgca_gaia_astrometry=gaia_dr3
+        gaia, hipparcos_astrometry=hip
     )
     assert changed.log_likelihood(params) != pytest.approx(
         sampler_joint.log_likelihood(params)
@@ -259,9 +258,6 @@ def test_nested_sampler_derives_dr3_for_hgca(
     original_epoch = gaia.ref_epoch
 
     sampler = NestedSampler(gaia, hipparcos_astrometry=hip)
-    explicit = NestedSampler(
-        gaia, hipparcos_astrometry=hip, hgca_gaia_astrometry=gaia_dr3
-    )
     derived = sampler.hgca_gaia_astrometry
     assert derived.gaia_release == "DR3"
     assert derived.sim_data == gaia.sim_data
@@ -279,9 +275,6 @@ def test_nested_sampler_derives_dr3_for_hgca(
     assert gaia.data_table.equals(original_table)
     assert gaia.ref_epoch == original_epoch
     params = np.asarray(param_dict_to_list(ORBIT_PARAMETERS))
-    assert sampler.log_likelihood(params) == pytest.approx(
-        explicit.log_likelihood(params)
-    )
 
 
 def test_nested_sampler_rejects_missing_dr3_window(
@@ -337,7 +330,7 @@ def test_nested_sampler_other_releases_require_dr3_for_hgca(
 ) -> None:
     _, hip = hgca_astrometry
     least_squares.epoch_astrometry.gaia_release = "DR2"
-    with pytest.raises(ValueError, match="hgca_gaia_astrometry"):
+    with pytest.raises(ValueError, match="DR3 or DR4"):
         NestedSampler(least_squares.epoch_astrometry, hipparcos_astrometry=hip)
 
 

@@ -1148,12 +1148,15 @@ def check_dr3_dr4_match(
 
     if verbose:
         match_types = (
+            "Probable match with proper-motion propagation",
             "Probable match",
+            "Provisional nearest neighbor with proper-motion propagation",
             "Provisional identical-ID neighbor",
-            "Provisional nearest neighbor",
         )
+
         probable_flag = best_match["probable_match"]
         probable = "unknown" if np.ma.is_masked(probable_flag) else bool(probable_flag)
+
         pm_flag = best_match["proper_motion_propagation"]
         pm_propagated = "unknown" if np.ma.is_masked(pm_flag) else bool(pm_flag)
 
