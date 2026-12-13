@@ -12,6 +12,14 @@ exogaia.data module
    :show-inheritance:
    :undoc-members:
 
+exogaia.inference module
+------------------------
+
+.. automodule:: exogaia.inference
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 exogaia.leastsq module
 ----------------------
 

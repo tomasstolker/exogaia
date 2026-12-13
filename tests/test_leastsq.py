@@ -80,14 +80,14 @@ def test_generate_orbit_grid(least_squares: LeastSquares) -> None:
 
 def test_fit_orbit(least_squares: LeastSquares) -> None:
     least_squares.best_param = np.array(param_dict_to_list(ORBIT_PARAMETERS))
-    least_squares.orbit_fit(inc_jitter=False, plot_file=None)
+    least_squares.orbit_fit(fit_jitter=False, plot_file=None)
     assert least_squares.fit_success
     assert least_squares.best_param.shape == (12,)
 
 
 def test_fit_orbit_with_jitter(least_squares: LeastSquares) -> None:
     least_squares.best_param = np.array(param_dict_to_list(ORBIT_PARAMETERS))
-    least_squares.orbit_fit(inc_jitter=True, plot_file=None)
+    least_squares.orbit_fit(fit_jitter=True, plot_file=None)
 
     assert least_squares.fit_success
     assert len(least_squares.best_param) == 12

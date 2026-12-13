@@ -2,15 +2,17 @@
 Module with utility functions.
 """
 
+import warnings
+
 from pathlib import Path
 from numbers import Real
 
 import numpy as np
 import pandas as pd
 
+from astroquery.gaia import Gaia
 from beartype import beartype, typing
 from nsstools import NssSource
-
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import brentq
 
@@ -1004,3 +1006,160 @@ def print_section(
     print(title)
     print(boundary)
     print()
+
+
+@beartype
+def check_dr3_dr4_match(
+    source_id: int,
+    gaia_release: str,
+    verbose: bool = True,
+    login_esa: bool = False,
+) -> typing.Optional[int]:
+    """
+    Find the counterpart of a Gaia DR3 or DR4 source in the other release.
+
+    Rank candidates in the following order:
+
+    1. Probable matches with proper-motion propagation.
+    2. Other probable matches.
+    3. Matches with proper-motion propagation and a finite angular distance.
+    4. Matches with an identical source ID.
+
+    Proper-motion propagation indicates that Gaia propagated the DR4 position
+    to the DR3 reference epoch (J2016.0). Within each priority, prefer the
+    smallest angular distance, with missing distances ranked last. Break any
+    remaining ties by choosing the smallest counterpart source ID. The last
+    two categories are provisional matches.
+
+    Parameters
+    ----------
+    source_id : int
+        Gaia source ID in the input release.
+    gaia_release : {'DR3', 'DR4'}
+        Release of the input source ID.
+    verbose : bool, default True
+        Print the counterpart ID, match type, probable-match flag, and
+        proper-motion propagation flag.
+    login_esa : bool, default False
+        Log in to the Gaia ESA Archive before querying. Use credentials
+        from ``~/.gaia_credentials`` if the file exists. Otherwise,
+        prompt for credentials.
+
+    Returns
+    -------
+    int or None
+        Source ID of the selected counterpart, or ``None`` if no usable
+        counterpart was found.
+    """
+
+    if gaia_release == "DR3":
+        input_column = "dr3_source_id"
+        counterpart_column = "source_id"
+        counterpart_release = "DR4"
+
+    elif gaia_release == "DR4":
+        input_column = "source_id"
+        counterpart_column = "dr3_source_id"
+        counterpart_release = "DR3"
+
+    else:
+        raise ValueError("The gaia_release must be 'DR3' or 'DR4'")
+
+    if login_esa:
+        if verbose:
+            print()
+
+        credentials_file = Path.home() / ".gaia_credentials"
+        if credentials_file.is_file():
+            Gaia.login(credentials_file=credentials_file)
+        else:
+            Gaia.login()
+
+    query = f"""
+    SELECT {counterpart_column}, angular_distance, probable_match,
+           proper_motion_propagation
+    FROM gaiadr4.dr3_neighbourhood
+    WHERE {input_column} = {source_id}
+    """
+    results = Gaia.launch_job(query, dump_to_file=False, verbose=False).get_results()
+
+    best_rank = None
+    best_match = None
+
+    for row in results:
+        if np.ma.is_masked(row[counterpart_column]):
+            continue
+
+        counterpart_id = int(row[counterpart_column])
+        distance = row["angular_distance"]
+
+        if np.ma.is_masked(distance) or not np.isfinite(distance) or distance < 0:
+            distance = np.inf
+
+        probable_flag = row["probable_match"]
+        pm_flag = row["proper_motion_propagation"]
+
+        probable = not np.ma.is_masked(probable_flag) and bool(probable_flag)
+        pm_propagated = not np.ma.is_masked(pm_flag) and bool(pm_flag)
+
+        finite_distance = (
+            distance is not None
+            and not np.ma.is_masked(distance)
+            and np.isfinite(distance)
+        )
+
+        if probable and pm_propagated:
+            priority = 0
+        elif probable:
+            priority = 1
+        elif pm_propagated and finite_distance:
+            priority = 2
+        elif counterpart_id == source_id:
+            priority = 3
+        else:
+            continue
+
+        # Compare tuples from left to right, preferring smaller values.
+        # Match priority comes first. Within the same priority, prefer the
+        # smallest angular distance and treat missing or non-finite distances
+        # as infinity. Use the smaller counterpart ID to break remaining ties.
+        # For example, (0, np.inf, 123) ranks ahead of (1, 0.01, 456)
+        # because priority 0 wins before the distances are compared.
+
+        rank = (
+            priority,
+            distance if finite_distance else np.inf,
+            counterpart_id,
+        )
+
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_match = row
+
+    if best_rank is None:
+        warnings.warn(
+            f"No usable Gaia {counterpart_release} counterpart "
+            f"found for Gaia {gaia_release} source {source_id}.",
+        )
+
+        return None
+
+    priority, _, counterpart_id = best_rank
+
+    if verbose:
+        match_types = (
+            "Probable match",
+            "Provisional identical-ID neighbor",
+            "Provisional nearest neighbor",
+        )
+        probable_flag = best_match["probable_match"]
+        probable = "unknown" if np.ma.is_masked(probable_flag) else bool(probable_flag)
+        pm_flag = best_match["proper_motion_propagation"]
+        pm_propagated = "unknown" if np.ma.is_masked(pm_flag) else bool(pm_flag)
+
+        print(f"\nGaia {counterpart_release} counterpart: {counterpart_id}")
+        print(f"Match type: {match_types[priority]}")
+        print(f"Gaia probable-match flag: {probable}")
+        print(f"DR4 position propagated to J2016.0: {pm_propagated}")
+
+    return counterpart_id

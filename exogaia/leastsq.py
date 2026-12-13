@@ -1479,10 +1479,10 @@ class LeastSquares:
         time of periastron. For each combination, the Kepler equation
         is solved and the five astrometric parameters and four
         Thiele-Innes constants are optimized with linear least squares.
-        With jitter enabled, each weighted linear fit is repeated as needed
-        to optimize the extra noise amplitude. The best grid point minimizes
-        the Gaussian deviance. The BIC counts all twelve orbit parameters
-        and, when fitted, one jitter parameter.
+        With jitter enabled, each weighted linear fit is repeated as
+        needed to optimize the extra noise amplitude. The best grid
+        point optimizes the Gaussian likelihood. The BIC counts all
+        twelve orbit parameters and, when fitted, one jitter parameter.
 
         Parameters
         ----------
@@ -1555,10 +1555,14 @@ class LeastSquares:
         # Epoch astrometry data
 
         obs_pos = self.data_table["centroid_pos_al"].to_numpy()
+        obs_err = self.data_table["centroid_pos_error_al"].to_numpy()
         rel_yr = self.data_table["relative_time_year"].to_numpy()
         sin_scan_ang = self.data_table["sin_scan_ang"].to_numpy()
         cos_scan_ang = self.data_table["cos_scan_ang"].to_numpy()
         par_fac = self.data_table["parallax_factor_al"].to_numpy()
+
+        formal_var = obs_err**2
+        max_jitter = 10.0  # (mas)
 
         if obs_pos.size <= n_param:
             raise ValueError(
@@ -1577,29 +1581,55 @@ class LeastSquares:
         )
 
         if fit_jitter:
-            obs_err = self.data_table["centroid_pos_error_al"].to_numpy()
-            formal_var = obs_err**2
-            max_jitter = 10.0  # (mas)
 
             def solve_with_jitter(design):
                 """
-                Fit a common along-scan jitter amplitude for a fixed design matrix.
+                Fit the linear coefficients and a common along-scan jitter.
 
-                For each trial jitter, refit the linear coefficients by weighted
-                least squares. Select the jitter that minimizes the full Gaussian
-                objective, including the variance normalization.
+                Refit the linear coefficients by weighted least squares at each trial
+                jitter. Select the jitter that minimizes the full Gaussian negative
+                log-likelihood, including the normalization for the total variance.
 
-                Return the objective, chi-square, jitter in mas, fitted positions
-                in mas, linear coefficients, and weighted design matrix.
+                Parameters
+                ----------
+                design : ndarray of shape (n_obs, n_params)
+                    Design matrix with one row per along-scan observation and one
+                    column per linear coefficient.
+
+                Returns
+                -------
+                tuple
+                    Negative log-likelihood, unreduced chi-square, best-fit jitter
+                    (mas), fitted along-scan positions (mas), fitted linear
+                    coefficients, and weighted design matrix at the best-fit jitter.
                 """
 
                 def fit_at_jitter(jitter):
-                    """Fit the linear coefficients at a fixed jitter in mas."""
+                    """
+                    Refit the linear coefficients at a fixed along-scan jitter.
+
+                    Add the jitter in quadrature to the formal uncertainties.
+                    Divide each observation and its design row by the resulting
+                    total standard deviation before solving the least-squares problem.
+
+                    Parameters
+                    ----------
+                    jitter : float
+                        Along-scan jitter standard deviation (mas).
+
+                    Returns
+                    -------
+                    tuple
+                        Full Gaussian negative log-likelihood, chi-square,
+                        trial jitter (mas), fitted along-scan positions (mas),
+                        fitted linear coefficients, and weighted design matrix.
+                    """
 
                     # Add jitter in quadrature to the formal uncertainties
 
                     jitter_var = jitter**2
-                    inv_sigma = 1.0 / np.sqrt(formal_var + jitter_var)
+                    fit_var = formal_var + jitter_var
+                    inv_sigma = 1.0 / np.sqrt(fit_var)
 
                     # Divide each design row and observation by its
                     # total uncertainty to solve the weighted problem
@@ -1608,30 +1638,38 @@ class LeastSquares:
                     weighted_design = design * inv_sigma[:, None]
                     weighted_obs = obs_pos * inv_sigma
 
-                    params = np.linalg.lstsq(
-                        weighted_design, weighted_obs, rcond=None
-                    )[0]
+                    params = np.linalg.lstsq(weighted_design, weighted_obs, rcond=None)[
+                        0
+                    ]
 
                     model = design @ params
                     chi2_fit = np.sum(((obs_pos - model) * inv_sigma) ** 2)
 
-                    # The log-variance term accounts for the cost
-                    # of increasing jitter. Subtracting the fixed
-                    # formal-error normalization makes this term
-                    # zero at zero jitter and preserves likelihood
-                    # differences.
+                    # The Gaussian normalization accounts for the
+                    # increase in variance as jitter grows. Include
+                    # it when optimizing over jitter.
 
-                    deviance = chi2_fit + np.log(formal_var + jitter_var).sum()
-                    return deviance, chi2_fit, jitter, model, params, weighted_design
+                    minus_two_log_like = (
+                        chi2_fit + (np.log(2.0 * np.pi) + np.log(fit_var)).sum()
+                    )
+
+                    return (
+                        minus_two_log_like,
+                        chi2_fit,
+                        jitter,
+                        model,
+                        params,
+                        weighted_design,
+                    )
 
                 # Optimize jitter using the scalar objective
 
-                def deviance_at_jitter(jitter):
-                    deviance, *_ = fit_at_jitter(jitter)
-                    return deviance
+                def neg_log_likelihood(jitter):
+                    fit_result = fit_at_jitter(jitter)
+                    return fit_result[0]
 
                 result = minimize_scalar(
-                    deviance_at_jitter,
+                    neg_log_likelihood,
                     bounds=(0.0, max_jitter),
                     method="bounded",
                     options={"xatol": 1e-8},
@@ -1640,11 +1678,7 @@ class LeastSquares:
                 if not result.success:
                     raise RuntimeError("The grid jitter fit did not converge")
 
-                # Compare the interior solution with both exact bounds.
-                return min(
-                    (fit_at_jitter(0.0), fit_at_jitter(result.x), fit_at_jitter(max_jitter)),
-                    key=lambda fit: fit[0],
-                )
+                return fit_at_jitter(result.x)
 
             if map_type == "chi2_det":
                 # Fit jitter independently for the five-parameter single-star model
@@ -1734,6 +1768,7 @@ class LeastSquares:
                         best_model, best_param, param_cov, ruwe = self.least_squares(
                             design, obs_pos=obs_pos, verbose=False
                         )
+
                         score = trial_chi2 = self.chi2
                         chi2_red = self.chi2_red
                         n_dof = self.n_dof
@@ -1812,7 +1847,17 @@ class LeastSquares:
             1.0 / 3.0
         )
 
+        # Bayesian information criterion
+        # BIC = -2 * log(L_max) + k * log(N), where k is the number of
+        # fitted parameters and N is the number of measurements
+
         bic = global_score + n_param * np.log(obs_pos.size)
+
+        if not fit_jitter:
+            # The score is chi-square. Add the fixed Gaussian
+            # normalization to recover the full -2 * log(L_max).
+
+            bic += np.sum(np.log(2.0 * np.pi) + np.log(formal_var))
 
         # Print best-fit parameters
 
@@ -1982,9 +2027,11 @@ class LeastSquares:
 
             elif map_type == "chi2_det":
                 cb.ax.set_ylabel(
-                    r"$2\ln(\mathcal{L}_\mathrm{orbit}/\mathcal{L}_\mathrm{single})$"
-                    if fit_jitter
-                    else r"$\chi^2_\mathrm{single} - \chi^2_\mathrm{orbit}$",
+                    (
+                        r"$2\ln(\mathcal{L}_\mathrm{orbit}/\mathcal{L}_\mathrm{single})$"
+                        if fit_jitter
+                        else r"$\chi^2_\mathrm{single} - \chi^2_\mathrm{orbit}$"
+                    ),
                     rotation=270,
                     labelpad=22,
                     fontsize=13.0,
@@ -1992,9 +2039,11 @@ class LeastSquares:
 
             elif map_type == "chi2_param":
                 cb.ax.set_ylabel(
-                    r"$2\ln(\mathcal{L}_\mathrm{max}/\mathcal{L})$"
-                    if fit_jitter
-                    else r"$\chi^2 - \chi^2_\mathrm{min}$",
+                    (
+                        r"$2\ln(\mathcal{L}_\mathrm{max}/\mathcal{L})$"
+                        if fit_jitter
+                        else r"$\chi^2 - \chi^2_\mathrm{min}$"
+                    ),
                     rotation=270,
                     labelpad=22,
                     fontsize=13.0,
@@ -2776,7 +2825,7 @@ class LeastSquares:
                 axs[1].invert_xaxis()
                 axs[1].legend(loc="upper left", frameon=False, fontsize=8)
 
-                axs[2].axhline(0.0, color="silver", lw=0.8, ls='--', zorder=1)
+                axs[2].axhline(0.0, color="silver", lw=0.8, ls="--", zorder=1)
 
                 axs[2].errorbar(
                     obs_time[0],
@@ -2865,7 +2914,7 @@ class LeastSquares:
                     np.degrees(np.arctan2(sin_scan_ang, cos_scan_ang)) % 360.0
                 )
 
-                axs[3].axhline(0.0, color="silver", lw=0.8, ls='--', zorder=1)
+                axs[3].axhline(0.0, color="silver", lw=0.8, ls="--", zorder=1)
 
                 axs[3].errorbar(
                     scan_angle_deg[0],

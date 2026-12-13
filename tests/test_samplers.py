@@ -3,6 +3,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import pytest
 
 from exogaia.data import GaiaAstrometry, HipparcosAstrometry
@@ -94,6 +95,7 @@ def test_plot_sampling_results(
 
 def test_nested_sampler_transforms_prior_cube() -> None:
     epoch_astrometry = GaiaAstrometry(primary_mass=(1.0, 0.1), verbose=False)
+    epoch_astrometry.data_table = pd.DataFrame()
     sampler = NestedSampler(epoch_astrometry, restrict_node=True)
 
     period_prior = sampler.priors["per"]

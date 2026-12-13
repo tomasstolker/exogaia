@@ -33,7 +33,12 @@ from scipy.interpolate import RegularGridInterpolator
 
 from exogaia.models import KeplerModel, StarModel
 from exogaia.planets import OccurrenceRate
-from exogaia.utils import binary_bias, print_section, read_hipparcos_header
+from exogaia.utils import (
+    binary_bias,
+    check_dr3_dr4_match,
+    print_section,
+    read_hipparcos_header,
+)
 
 Gaia.ROW_LIMIT = -1
 
@@ -1076,6 +1081,7 @@ class GaiaAstrometry(EpochAstrometry):
         self,
         source_id: typing.Optional[typing.Union[int, np.int64, str]] = None,
         gaia_release: str = "DR4",
+        check_dr3_dr4: bool = True,
     ) -> typing.Dict[str, Real]:
         """
         Retrieve stellar parameters and astrometric diagnostics
@@ -1126,6 +1132,11 @@ class GaiaAstrometry(EpochAstrometry):
             print(f"Source ID: {source_id}")
             print(f"Reference epoch: J{ref_epoch:.1f}")
 
+        if check_dr3_dr4:
+            source_check = check_dr3_dr4_match(
+                source_id, gaia_release, verbose=self.verbose, login_esa=self.login_esa
+            )
+
         parquet_file = (
             Path.home() / f".exogaia/gaia_{gaia_release.lower()}_200pc.parquet"
         )
@@ -1155,6 +1166,9 @@ class GaiaAstrometry(EpochAstrometry):
             # or source not found in the Parquet table.
 
             if self.login_esa:
+                if self.verbose:
+                    print()
+
                 credentials_file = Path.home() / ".gaia_credentials"
 
                 if credentials_file.is_file():
