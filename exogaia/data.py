@@ -1133,7 +1133,7 @@ class GaiaAstrometry(EpochAstrometry):
             print(f"Reference epoch: J{ref_epoch:.1f}")
 
         if match_dr3_dr4:
-            source_check = check_dr3_dr4_match(
+            _ = check_dr3_dr4_match(
                 source_id, gaia_release, verbose=self.verbose, login_esa=self.login_esa
             )
 
@@ -1520,7 +1520,9 @@ class GaiaAstrometry(EpochAstrometry):
 
         source_id = int(source_id)
 
-        model_param = self.query_source(source_id, gaia_release="DR4", match_dr3_dr4=False)
+        model_param = self.query_source(
+            source_id, gaia_release="DR4", match_dr3_dr4=False
+        )
 
         if self.verbose:
             print_section("Retrieving epoch astrometry")
@@ -2339,6 +2341,7 @@ class HipparcosAstrometry(EpochAstrometry):
     @beartype
     def retrieve_data(
         self,
+        gaia_source_id: typing.Optional[typing.Union[int, np.int64]] = None,
     ) -> dict:
         """
         Retrieve Hipparcos-2 epoch astrometry.
@@ -2355,31 +2358,41 @@ class HipparcosAstrometry(EpochAstrometry):
         dict
             Reference astrometric parameters used for the
             Hipparcos-2 solution.
+        gaia_source_id : int, None
+            Gaia DR3 source ID that corresponds to ``hip_id``.
+            Simbad will be queried if set to ``None``.
         """
 
         if self.verbose:
             print_section("Retrieve Hipparcos data")
 
-        # Query SIMBAD for the corresponding Gaia DR3 source ID
+        if gaia_source_id is None:
+            # Query SIMBAD for the corresponding Gaia DR3 source ID
 
-        Simbad.add_votable_fields("ids")
-        simbad_result = Simbad.query_object(f"HIP {self.hip_id}")
+            simbad = Simbad(timeout=60.0, simbad_server="simbad.harvard.edu")
+            simbad.add_votable_fields("ids")
+            simbad_result = Simbad.query_object(f"HIP {self.hip_id}")
 
-        if simbad_result is None or len(simbad_result) == 0:
-            raise ValueError(f"HIP {self.hip_id} was not found in SIMBAD.")
+            if simbad_result is None or len(simbad_result) == 0:
+                raise ValueError(f"HIP {self.hip_id} was not found in SIMBAD.")
 
-        gaia_matches = [
-            identifier.strip()
-            for identifier in simbad_result["ids"][0].split("|")
-            if identifier.strip().startswith("Gaia DR3 ")
-        ]
+            gaia_matches = [
+                identifier.strip()
+                for identifier in simbad_result["ids"][0].split("|")
+                if identifier.strip().startswith("Gaia DR3 ")
+            ]
 
-        if not gaia_matches:
-            raise ValueError(
-                f"HIP {self.hip_id} does not have a Gaia DR3 ID in SIMBAD."
+            if not gaia_matches:
+                raise ValueError(
+                    f"HIP {self.hip_id} does not have a Gaia DR3 ID in SIMBAD."
+                )
+
+            self.gaia_dr3_id = np.int64(
+                gaia_matches[0].removeprefix("Gaia DR3 ").strip()
             )
 
-        self.gaia_dr3_id = np.int64(gaia_matches[0].removeprefix("Gaia DR3 ").strip())
+        else:
+            self.gaia_dr3_id = gaia_source_id
 
         # Hipparcos epochs
         # The Hipparcos IAD epochs are provided as offsets in Julian years (?)
