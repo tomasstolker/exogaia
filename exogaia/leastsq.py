@@ -11,7 +11,6 @@ import numpy as np
 
 from astropy import units as u
 from beartype import beartype, typing
-from matplotlib.gridspec import GridSpec
 from matplotlib.colorbar import Colorbar
 from matplotlib.figure import Figure
 from scipy.linalg import cho_factor, cho_solve
@@ -27,6 +26,21 @@ from exogaia.utils import (
     print_section,
     thiele_innes_to_campbell,
 )
+
+
+def _format_mass_for_plot(mass: float) -> str:
+    """Format a mass value for use inside a Matplotlib mathtext label."""
+    if not np.isfinite(mass):
+        return r"\mathrm{n/a}"
+    if mass == 0:
+        return "0"
+
+    coefficient, exponent = f"{mass:.3e}".split("e")
+    exponent = int(exponent)
+    if exponent == 0:
+        return coefficient
+
+    return rf"{coefficient} \times 10^{{{exponent}}}"
 
 
 class LeastSquares:
@@ -176,6 +190,48 @@ class LeastSquares:
             count_param += 1
 
         return f"{class_name}({params})"
+
+    def _plot_title(self) -> str:
+        """Format the Gaia designation and adopted primary mass."""
+        gaia_release = getattr(self.epoch_astrometry, "gaia_release", None)
+        source_id = getattr(self.epoch_astrometry, "source_id", None)
+
+        if source_id is None and self.epoch_astrometry.sim_data:
+            designation = "Simulated Gaia astrometry"
+        else:
+            release = str(gaia_release).upper() if gaia_release else "(unknown release)"
+            source = str(source_id) if source_id is not None else "(unknown ID)"
+            designation = f"Gaia {release} {source}"
+
+        mass_title = "Primary mass unavailable"
+        if self.primary_mass is not None:
+            mass, mass_sigma = self.primary_mass
+            if mass is not None and np.isfinite(mass):
+                mass_value = f"{mass:.4g}"
+                if mass_sigma is not None and np.isfinite(mass_sigma):
+                    mass_value += rf" \pm {mass_sigma:.4g}"
+                mass_title = rf"Primary mass $= {mass_value}\,M_\odot$"
+
+        return f"{designation}\n{mass_title}"
+
+    def _annotate_source(self, ax) -> None:
+        """Place the Gaia designation and primary mass inside a panel."""
+        ax.text(
+            0.02,
+            0.98,
+            self._plot_title(),
+            transform=ax.transAxes,
+            ha="left",
+            va="top",
+            fontsize=11,
+            bbox={
+                "boxstyle": "round,pad=0.25",
+                "facecolor": "white",
+                "edgecolor": "none",
+                "alpha": 0.85,
+            },
+            zorder=10,
+        )
 
     @beartype
     def calc_excess_noise(
@@ -584,7 +640,7 @@ class LeastSquares:
             )
 
             fig, axs = plt.subplots(
-                1, 2, figsize=(14, 4), gridspec_kw={"wspace": -0.05}
+                1, 2, figsize=(14, 5.5), gridspec_kw={"wspace": -0.05}
             )
 
             axs[0].set_aspect("equal", adjustable="box")
@@ -646,6 +702,8 @@ class LeastSquares:
                 + "\n"
                 rf"$\mu_\mathrm{{Dec}}$ = {self.best_param[4]:.3f} $\pm$ {param_sig[4]:.3f} mas/yr"
             )
+
+            axs[1].axhline(0.0, color="silver", lw=0.8, ls="--", zorder=1)
 
             axs[1].errorbar(
                 obs_time[0],
@@ -709,7 +767,9 @@ class LeastSquares:
                 fontsize=12,
             )
 
-            plt.savefig(plot_file)
+            axs[-1].set_title(self._plot_title(), fontsize=11)
+            fig.subplots_adjust(top=0.79)
+            fig.savefig(plot_file)
 
         return fig
 
@@ -855,7 +915,9 @@ class LeastSquares:
 
             # Create plot with residuals
 
-            fig, axs = plt.subplots(1, 3, figsize=(18, 4), gridspec_kw={"wspace": 0.25})
+            fig, axs = plt.subplots(
+                1, 3, figsize=(18, 5.5), gridspec_kw={"wspace": 0.25}
+            )
 
             # axs[0].set_aspect("equal", adjustable="box")
             # axs[1].set_aspect("equal", adjustable="box")
@@ -1021,6 +1083,8 @@ class LeastSquares:
             axs[1].set_ylabel(r"$\Delta\delta$ (mas)")
             axs[1].invert_xaxis()
 
+            axs[2].axhline(0.0, color="silver", lw=0.8, ls="--", zorder=1)
+
             axs[2].errorbar(
                 obs_time[0],
                 residuals[0],
@@ -1078,7 +1142,9 @@ class LeastSquares:
                 fontsize=12,
             )
 
-            plt.savefig(plot_file)
+            axs[-1].set_title(self._plot_title(), fontsize=11)
+            fig.subplots_adjust(top=0.79)
+            fig.savefig(plot_file)
 
         return fig
 
@@ -1234,7 +1300,9 @@ class LeastSquares:
 
             # Create plot with residuals
 
-            fig, axs = plt.subplots(1, 3, figsize=(18, 4), gridspec_kw={"wspace": 0.25})
+            fig, axs = plt.subplots(
+                1, 3, figsize=(18, 5.5), gridspec_kw={"wspace": 0.25}
+            )
 
             # axs[0].set_aspect("equal", adjustable="box")
             # axs[1].set_aspect("equal", adjustable="box")
@@ -1403,6 +1471,8 @@ class LeastSquares:
             axs[1].set_ylabel(r"$\Delta\delta$ (mas)")
             axs[1].invert_xaxis()
 
+            axs[2].axhline(0.0, color="silver", lw=0.8, ls="--", zorder=1)
+
             axs[2].errorbar(
                 obs_time[0],
                 residuals[0],
@@ -1460,7 +1530,9 @@ class LeastSquares:
                 fontsize=12,
             )
 
-            plt.savefig(plot_file)
+            axs[-1].set_title(self._plot_title(), fontsize=9)
+            fig.subplots_adjust(top=0.79)
+            fig.savefig(plot_file)
 
         return fig
 
@@ -1984,13 +2056,11 @@ class LeastSquares:
 
             # Create goodness-of-fit plot
 
-            fig = plt.figure(figsize=(4, 3))
+            fig = plt.figure(figsize=(4, 3.5), layout="constrained")
 
-            grid_spec = GridSpec(1, 2, width_ratios=[4.0, 0.25])
-            grid_spec.update(wspace=0.07, hspace=0, left=0, right=1, bottom=0, top=1)
-
-            ax = plt.subplot(grid_spec[0, 0])
-            ax_cb = plt.subplot(grid_spec[0, 1])
+            grid_spec = fig.add_gridspec(1, 2, width_ratios=[4.0, 0.25], wspace=0.07)
+            ax = fig.add_subplot(grid_spec[0, 0])
+            ax_cb = fig.add_subplot(grid_spec[0, 1])
 
             x_grid, y_grid = np.meshgrid(10.0**logp_list, ecc_list)
 
@@ -2083,7 +2153,8 @@ class LeastSquares:
             ax.set_ylabel("Eccentricity")
             ax.set_xscale("log")
 
-            plt.savefig(plot_file)
+            fig.suptitle(self._plot_title(), fontsize=11)
+            fig.savefig(plot_file)
 
         return fig
 
@@ -2164,43 +2235,43 @@ class LeastSquares:
 
         lower = np.array(
             [
-                -1000.0,  # (mas)
-                -1000.0,  # (mas)
-                0.0,  # (mas)
-                -10000.0,  # (mas/yr)
-                -10000.0,  # (mas/yr)
-                10.0,  # (days)
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
+                -1000.0,  # Right ascension offset (mas)
+                -1000.0,  # Declination offset (mas)
+                0.0,  # Parallax (mas)
+                -10000.0,  # Proper motion in right ascension (mas/yr)
+                -10000.0,  # Proper motion in declination (mas/yr)
+                10.0,  # Orbital period, P (days)
+                0.0,  # Eccentricity, e
+                0.0,  # Periastron phase, tau (fraction of an orbit)
+                0.0,  # Photocentre semimajor axis, a_0 (mas)
+                0.0,  # Inclination, i (rad)
+                0.0,  # Argument of periastron, omega (rad)
+                0.0,  # Longitude of the ascending node, Omega (rad)
             ]
         )
 
         upper = np.array(
             [
-                1000.0,  # (mas)
-                1000.0,  # (mas)
-                1000.0,  # (mas)
-                10000.0,  # (mas/yr)
-                10000.0,  # (mas/yr)
-                1e6,  # (days)
-                0.99999,
-                1.0,
-                1e4,
-                np.pi,
-                2.0 * np.pi,
-                2.0 * np.pi,
+                1000.0,  # Right ascension offset (mas)
+                1000.0,  # Declination offset (mas)
+                1000.0,  # Parallax (mas)
+                10000.0,  # Proper motion in right ascension (mas/yr)
+                10000.0,  # Proper motion in declination (mas/yr)
+                1e6,  # Orbital period, P (days)
+                0.99999,  # Eccentricity, e
+                1.0,  # Periastron phase, tau (fraction of an orbit)
+                1e4,  # Photocentre semimajor axis, a_0 (mas)
+                np.pi,  # Inclination, i (rad)
+                2.0 * np.pi,  # Argument of periastron, omega (rad)
+                2.0 * np.pi,  # Longitude of the ascending node, Omega (rad)
             ]
         )
 
         # Include jitter in the bounds list
 
         if fit_jitter:
-            lower = np.append(lower, 0.0)  # (mas)
-            upper = np.append(upper, 10.0)  # (mas)
+            lower = np.append(lower, 0.0)  # Along-scan jitter amplitude (mas)
+            upper = np.append(upper, 10.0)  # Along-scan jitter amplitude (mas)
 
         bounds = (lower, upper)
 
@@ -2344,7 +2415,7 @@ class LeastSquares:
 
             # Calculate companion mass (Msun)
 
-            f_mass, mass_2 = calc_mass_from_sma(
+            self.f_mass, self.mass_2 = calc_mass_from_sma(
                 sma_0=self.best_param[8],
                 period=self.best_param[5],
                 parallax=self.best_param[2],
@@ -2354,8 +2425,8 @@ class LeastSquares:
             # Relative semi-major axis (i.e. a = a1 + a2) in au
             # Primary and companion masses in Msun
 
-            sma = (
-                (self.best_param[5] / 365.25) ** 2 * (self.primary_mass[0] + mass_2)
+            self.sma_rel = (
+                (self.best_param[5] / 365.25) ** 2 * (self.primary_mass[0] + self.mass_2)
             ) ** (1.0 / 3.0)
 
             # Use the formal uncertainties and the 12 parameters for a
@@ -2483,9 +2554,9 @@ class LeastSquares:
                 print(f"Number of Jacobian evaluations: {result.njev}")
 
                 print("\nDerived parameters:")
-                print(f"   - Relative semi-major axis (au) = {sma:.3f}")
-                print(f"   - Mass function (Msun) = {f_mass:.3e}")
-                print(f"   - Companion mass (Msun) = {mass_2:.3e}")
+                print(f"   - Relative semi-major axis (au) = {self.sma_rel:.3f}")
+                print(f"   - Mass function (Msun) = {self.f_mass:.3e}")
+                print(f"   - Companion mass (Msun) = {self.mass_2:.3e}")
 
             if fit_jitter:
                 # Store the jitter separately
@@ -2803,21 +2874,33 @@ class LeastSquares:
                         "is not plotted."
                     )
 
-                axs[1].set_title(
+                orbit_parameters_left = (
                     rf"$P = {self.best_param[5]:.3f} \pm "
-                    rf"{param_sig[5]:.3f}\ \mathrm{{days}}$" + "\n"
-                    rf"$e = {self.best_param[6]:.3f} \pm "
-                    rf"{param_sig[6]:.3f}$" + "\n"
-                    rf"$\tau = {self.best_param[7]:.3f} \pm "
-                    rf"{param_sig[7]:.3f}$" + "\n"
+                    rf"{param_sig[5]:.3f}\ \mathrm{{days}}$",
+                    rf"$e = {self.best_param[6]:.3f} \pm {param_sig[6]:.3f}$",
+                    rf"$\tau = {self.best_param[7]:.3f} \pm {param_sig[7]:.3f}$",
                     rf"$a_0 = {self.best_param[8]:.3f} \pm "
-                    rf"{param_sig[8]:.3f}\ \mathrm{{mas}}$" + "\n"
+                    rf"{param_sig[8]:.3f}\ \mathrm{{mas}}$",
                     rf"$i = {np.degrees(self.best_param[9]):.3f} \pm "
-                    rf"{np.degrees(param_sig[9]):.3f}\ \mathrm{{deg}}$" + "\n"
+                    rf"{np.degrees(param_sig[9]):.3f}\ \mathrm{{deg}}$",
+                )
+                orbit_parameters_right = (
                     rf"$\omega = {np.degrees(self.best_param[10]):.3f} \pm "
-                    rf"{np.degrees(param_sig[10]):.3f}\ \mathrm{{deg}}$" + "\n"
+                    rf"{np.degrees(param_sig[10]):.3f}\ \mathrm{{deg}}$",
                     rf"$\Omega = {np.degrees(self.best_param[11]):.3f} \pm "
-                    rf"{np.degrees(param_sig[11]):.3f}\ \mathrm{{deg}}$"
+                    rf"{np.degrees(param_sig[11]):.3f}\ \mathrm{{deg}}$",
+                    rf"$a_\mathrm{{rel}} = {self.sma_rel:.3f}\ \mathrm{{au}}$",
+                    rf"$f_M = {_format_mass_for_plot(self.f_mass)}\,M_\odot$",
+                    rf"$M_2 = {_format_mass_for_plot(self.mass_2)}\,M_\odot$",
+                )
+                axs[1].set_title(
+                    "\n".join(orbit_parameters_left), loc="left", fontsize=11
+                )
+                axs[1].set_title(
+                    "\n".join(orbit_parameters_right),
+                    loc="right",
+                    fontsize=11,
+                    multialignment="left",
                 )
 
                 axs[1].set_xlabel(r"$\Delta\alpha$ (mas)")
@@ -2968,6 +3051,7 @@ class LeastSquares:
                     ylabel=r"Residuals (mas)",
                 )
 
+                self._annotate_source(axs[0])
                 fig.savefig(plot_file)
 
         else:
