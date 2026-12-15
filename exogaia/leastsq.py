@@ -1919,17 +1919,15 @@ class LeastSquares:
             1.0 / 3.0
         )
 
-        # Bayesian information criterion
-        # BIC = -2 * log(L_max) + k * log(N), where k is the number of
-        # fitted parameters and N is the number of measurements
+        # BIC with the fixed Gaussian normalization omitted
 
         bic = global_score + n_param * np.log(obs_pos.size)
 
-        if not fit_jitter:
-            # The score is chi-square. Add the fixed Gaussian
-            # normalization to recover the full -2 * log(L_max).
+        if fit_jitter:
+            # The jitter score includes the full Gaussian normalization
+            # Subtract its zero-jitter value to match the other fits
 
-            bic += np.sum(np.log(2.0 * np.pi) + np.log(formal_var))
+            bic -= np.sum(np.log(2.0 * np.pi) + np.log(formal_var))
 
         # Print best-fit parameters
 
@@ -2153,7 +2151,7 @@ class LeastSquares:
             ax.set_ylabel("Eccentricity")
             ax.set_xscale("log")
 
-            fig.suptitle(self._plot_title(), fontsize=11)
+            fig.suptitle(self._plot_title(), fontsize=9)
             fig.savefig(plot_file)
 
         return fig
