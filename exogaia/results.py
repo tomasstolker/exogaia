@@ -118,7 +118,8 @@ class SamplingResults:
             print(f"Source ID: {self.epoch_astrometry.source_id}")
 
         print(
-            f"Primary mass: {self.epoch_astrometry.primary_mass[0]} +/- {self.epoch_astrometry.primary_mass[1]}"
+            f"Primary mass: {self.epoch_astrometry.primary_mass[0]} "
+            f"+/- {self.epoch_astrometry.primary_mass[1]}"
         )
         print(f"\nNumber of parameters: {self.n_params}")
         print(f"Samples shape: {self.samples.shape}")
@@ -843,6 +844,8 @@ class SamplingResults:
         For photocenter fits with acceleration or jerk, the epoch
         astrometry is corrected for the maximum-likelihood trend. The
         curves and positions at ``marker_time`` show the Keplerian orbit.
+        The title reports the median companion mass in Jupiter masses with
+        asymmetric errors from the 16th and 68th posterior percentiles.
 
         Parameters
         ----------
@@ -907,8 +910,9 @@ class SamplingResults:
             for key, value in truths.items():
                 print(f"   - {key} = {value:.2f}")
 
-        fig = plt.figure(figsize=(3.8, 2))
+        fig = plt.figure(figsize=(3.8, 2.6))
         ax = plt.gca()
+        fig.subplots_adjust(top=0.72)
 
         rng = np.random.default_rng()
 
@@ -1427,6 +1431,68 @@ class SamplingResults:
                 zorder=3,
             )
 
+        # Label the adopted primary mass and the companion-mass posterior
+
+        gaia_release = getattr(self.epoch_astrometry, "gaia_release", None)
+        source_id = getattr(self.epoch_astrometry, "source_id", None)
+
+        if source_id is None and getattr(self.epoch_astrometry, "sim_data", False):
+            designation = "Simulated Gaia astrometry"
+
+        else:
+            release = str(gaia_release).upper()
+            source = str(source_id)
+            designation = f"Gaia {release} {source}"
+
+        primary_mass, primary_sigma = self.epoch_astrometry.primary_mass
+        primary_value = rf"{primary_mass} \pm {primary_sigma}"
+        primary_label = rf"$M_1 = {primary_value}\,M_\odot$"
+
+        # Use the full posterior and propagate the primary mass uncertainty
+
+        orbit_columns = [self.param_indices[key] for key in ("sma", "per", "parallax")]
+
+        orbit_samples = self.samples[:, orbit_columns]
+
+        mass_draws = truncnorm.rvs(
+            a=-primary_mass / primary_sigma,
+            b=np.inf,
+            loc=primary_mass,
+            scale=primary_sigma,
+            size=len(orbit_samples),
+            random_state=rng,
+        )
+
+        companion_masses = np.array(
+            [
+                calc_mass_from_sma(
+                    sma_0=sma,
+                    period=period,
+                    parallax=parallax,
+                    primary_mass=mass_draw,
+                )[1]
+                for (sma, period, parallax), mass_draw in zip(orbit_samples, mass_draws)
+            ]
+        )
+
+        p16, median, p68 = np.percentile(
+            companion_masses * u.M_sun.to(u.M_jup), [16, 50, 68]
+        )
+
+        lower_error = median - p16
+        upper_error = p68 - median
+
+        companion_label = (
+            rf"$M_2 = {median:.3g}"
+            rf"_{{-{lower_error:.3g}}}^{{+{upper_error:.3g}}}"
+            r"\,M_\mathrm{Jup}$"
+        )
+
+        ax.set_title(
+            f"{designation}\n{primary_label} {companion_label}",
+            fontsize=8,
+        )
+
         plt.xlabel(r"$\Delta$RA (mas)")
         plt.ylabel(r"$\Delta$Dec (mas)")
 
@@ -1442,7 +1508,7 @@ class SamplingResults:
         # ax.set_aspect("equal", adjustable="box")
 
         plt.legend(
-            loc="upper left", frameon=False, fontsize=8, ncol=2, columnspacing=0.8
+            loc="upper left", frameon=False, fontsize=7, ncol=2, columnspacing=0.8
         )
 
         if plot_file is None:
